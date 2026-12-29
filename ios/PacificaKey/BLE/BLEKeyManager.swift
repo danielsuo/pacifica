@@ -46,7 +46,11 @@ enum BLEKeyError: Error, Equatable, LocalizedError {
   var errorDescription: String? {
     switch self {
     case .missingPSK:
-      return "No pairing key configured. Add your 32-byte PSK in Settings."
+      #if os(watchOS)
+        return "No pairing key synced. Open PacificaKey on iPhone to sync your key."
+      #else
+        return "No pairing key configured. Add your 32-byte PSK in Settings."
+      #endif
     case .bluetoothUnavailable(let reason):
       return reason
     case .notConnected:
@@ -90,7 +94,9 @@ struct CommandFeedback: Equatable, Sendable {
 final class BLEKeyManager: NSObject {
   static let shared = BLEKeyManager()
 
-  static let restoreIdentifier = "com.danielsuo.pacificakey.central"
+  #if os(iOS)
+    static let restoreIdentifier = "com.danielsuo.pacificakey.central"
+  #endif
   static let serviceUUID = CBUUID(string: PacificaProtocol.serviceUUIDString)
   static let commandUUID = CBUUID(string: PacificaProtocol.commandUUIDString)
   static let statusUUID = CBUUID(string: PacificaProtocol.statusUUIDString)
@@ -104,6 +110,13 @@ final class BLEKeyManager: NSObject {
   private static let backgroundRSSIInterval: TimeInterval = 3.0
   private static let keepaliveInterval: TimeInterval = 90.0
   private static let reconnectDelaySeconds: TimeInterval = 1.0
+  #if os(watchOS)
+    private static let unauthorizedMessage =
+      "Bluetooth permission is denied. Enable it in Settings."
+  #else
+    private static let unauthorizedMessage =
+      "Bluetooth permission is denied. Enable it in iOS Settings."
+  #endif
 
   // MARK: - Observable UI State
 
@@ -196,13 +209,20 @@ final class BLEKeyManager: NSObject {
       connectionState = .unsupported
       return
     }
-    central = CBCentralManager(
-      delegate: self,
-      queue: .main,
-      options: [
+    #if os(iOS)
+      let options: [String: Any] = [
         CBCentralManagerOptionRestoreIdentifierKey: Self.restoreIdentifier,
         CBCentralManagerOptionShowPowerAlertKey: true,
       ]
+    #else
+      let options: [String: Any] = [
+        CBCentralManagerOptionShowPowerAlertKey: true
+      ]
+    #endif
+    central = CBCentralManager(
+      delegate: self,
+      queue: .main,
+      options: options
     )
   }
 
@@ -212,7 +232,13 @@ final class BLEKeyManager: NSObject {
     refreshRSSITimer()
     if connectionState == .scanning, let central, central.state == .poweredOn {
       central.stopScan()
-      beginScanning()
+      #if os(watchOS)
+        if foreground || !readyWaiters.isEmpty {
+          connectOrScan()
+        }
+      #else
+        beginScanning()
+      #endif
     } else if foreground, connectionState == .ready, let peripheral, let statusCharacteristic {
       peripheral.readValue(for: statusCharacteristic)
       peripheral.readRSSI()
@@ -290,6 +316,7 @@ final class BLEKeyManager: NSObject {
       pskFingerprint = nil
       lastErrorMessage = error.localizedDescription
     }
+    refreshKeepaliveTimer()
   }
 
   func savePSK(fromRawInput rawInput: String) throws {
@@ -311,6 +338,22 @@ final class BLEKeyManager: NSObject {
   }
 
   // MARK: - Command Dispatch
+
+  /// Whether the UI should allow triggering `command` right now. `FOB_POWER(0)` remains enabled as
+  /// an emergency kill whenever connected with a PSK, even while busy or in LVD lockout.
+  func canSend(_ command: PacificaCommand) -> Bool {
+    guard connectionState.isReady, hasPSK else { return false }
+    if command == .fobPower(enabled: false) {
+      return true
+    }
+    if status?.isLVDActive == true, command.isBlockedByLVD {
+      return false
+    }
+    if status?.isBusy == true || activeCommand != nil {
+      return false
+    }
+    return true
+  }
 
   /// Enqueues an authenticated command. When `waitForConnection > 0` (used by App Intents), waits
   /// up to that duration for `PacificaKey` to reconnect.
@@ -394,7 +437,7 @@ final class BLEKeyManager: NSObject {
     case .poweredOff:
       return .bluetoothUnavailable("Bluetooth is turned off.")
     case .unauthorized:
-      return .bluetoothUnavailable("Bluetooth permission is denied. Enable it in iOS Settings.")
+      return .bluetoothUnavailable(Self.unauthorizedMessage)
     case .unsupported:
       return .bluetoothUnavailable("Bluetooth Low Energy is not supported on this device.")
     default:
@@ -746,8 +789,14 @@ final class BLEKeyManager: NSObject {
     reconnectTimer?.invalidate()
     reconnectTimer = nil
     guard isForeground else {
-      // Queue central.connect immediately before iOS re-suspends the app.
-      connectOrScan()
+      #if os(watchOS)
+        if !readyWaiters.isEmpty {
+          connectOrScan()
+        }
+      #else
+        // Queue central.connect immediately before iOS re-suspends the app.
+        connectOrScan()
+      #endif
       return
     }
     reconnectTimer = Timer.scheduledTimer(
@@ -884,9 +933,7 @@ extension BLEKeyManager: CBCentralManagerDelegate {
     case .unauthorized:
       connectionState = .unauthorized
       resetSessionState()
-      let err = BLEKeyError.bluetoothUnavailable(
-        "Bluetooth permission is denied. Enable it in iOS Settings."
-      )
+      let err = BLEKeyError.bluetoothUnavailable(Self.unauthorizedMessage)
       failAllPending(with: err)
       resolveReadyWaiters(with: .failure(err))
     case .unsupported:
@@ -906,18 +953,20 @@ extension BLEKeyManager: CBCentralManagerDelegate {
     }
   }
 
-  func centralManager(
-    _ central: CBCentralManager,
-    willRestoreState dict: [String: Any]
-  ) {
-    guard let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral],
-      let first = restored.first
-    else { return }
-    peripheral = first
-    peripheralName = first.name ?? PacificaProtocol.deviceName
-    settings.lastPeripheralUUID = first.identifier
-    first.delegate = self
-  }
+  #if os(iOS)
+    func centralManager(
+      _ central: CBCentralManager,
+      willRestoreState dict: [String: Any]
+    ) {
+      guard let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral],
+        let first = restored.first
+      else { return }
+      peripheral = first
+      peripheralName = first.name ?? PacificaProtocol.deviceName
+      settings.lastPeripheralUUID = first.identifier
+      first.delegate = self
+    }
+  #endif
 
   func centralManager(
     _ central: CBCentralManager,

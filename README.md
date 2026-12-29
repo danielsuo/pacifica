@@ -7,9 +7,9 @@ Minimal-profile, direct-plug, power-only OBD-II Bluetooth Low Energy fob box for
 - **Power-only OBD-II, negligible parasitic draw:** Wires only Pin 16 (`+12 V`) and Pin 4 (chassis `GND`); Pin 5 and all CAN/data pins stay disconnected. Draws **`30.15 µA` typical** at `12.6 V` while BLE advertising (`0.0651 Ah` / `0.081%` of an `80 Ah` H7 AGM battery over 90 days; `93.11 µA` worst-case at `85 °C`; `21.30 µA` in `11.8 V` LVD cutoff).
 - **Compact, recessed-port enclosure:** `98.0 × 68.0 × 15.0 mm` body with a recommended **`12 mm` neck** to clear the Pacifica's recessed under-dash OBD-II pocket (plus the original `3 mm` lip variant and parametric OpenSCAD). Verified `0.000000 mm³` B-Rep interference across static, swept-assembly, and `5.0 mm` `J1` unplug checks.
 - **Single-plate, support-free fitment print:** `11` PLA parts (split `12 mm` enclosure + 1:1 mockups of every inner part, including a pin-free hollow J1962 plug) on one `256 × 256 mm` Bambu Lab X1C plate with **`0.000 mm²` overhang `> 45°`** (`0` geometry/code diff against carrier PCB v2.0/v2.0b).
-- **Full-stack software & CI included:** Pure-Rust `nRF52840` firmware ([`firmware/`](firmware/)), shared HMAC-SHA256 challenge-response BLE protocol ([`protocol/`](protocol/)), native SwiftUI iOS 17+ app with App Intents & proximity engine ([`ios/`](ios/)), and GitHub Actions CI for both UF2 builds and iOS Simulator tests + TestFlight upload.
+- **Full-stack software & CI included:** Pure-Rust `nRF52840` firmware ([`firmware/`](firmware/)), shared HMAC-SHA256 challenge-response BLE protocol ([`protocol/`](protocol/)), native SwiftUI iOS 17+ and watchOS 10+ companion apps with Siri App Intents, WatchConnectivity key sync & proximity engine ([`ios/`](ios/)), and GitHub Actions CI for UF2 builds, iOS Simulator tests, watchOS Simulator builds, and single-bundle TestFlight upload.
 
-> **Status — v2.0b GO TO ORDER:** Hardware, CAD, turnkey JLCPCB PCBA files, Rust firmware, and the iOS 17+ app are all included. All 3 `P1` findings from the independent 3-reviewer electronics audit ([`docs/ELECTRONICS_PANEL_AUDIT.md`](docs/ELECTRONICS_PANEL_AUDIT.md)) are resolved in **v2.0b** with **zero Gerber/CPL respin** (`0 P0 · 0 open P1 · 4 P2`; KiCad 10.0.3 `ERC = 0`, `DRC = 0`, `unconnected = 0`, `schematic parity = 0`).
+> **Status — v2.0b GO TO ORDER:** Hardware, CAD, turnkey JLCPCB PCBA files, Rust firmware, and the iOS 17+ / watchOS 10+ apps are all included. All 3 `P1` findings from the independent 3-reviewer electronics audit ([`docs/ELECTRONICS_PANEL_AUDIT.md`](docs/ELECTRONICS_PANEL_AUDIT.md)) are resolved in **v2.0b** with **zero Gerber/CPL respin** (`0 P0 · 0 open P1 · 4 P2`; KiCad 10.0.3 `ERC = 0`, `DRC = 0`, `unconnected = 0`, `schematic parity = 0`).
 
 ![Carrier PCB v2.0 assembly callout, KiCad 3D views, and enclosure Z-stack](docs/images/fig2_pcb_callout_and_3d.png)
 
@@ -39,12 +39,13 @@ Pure-Rust workspace targeting the Seeed XIAO `nRF52840` (`thumbv7em-none-eabihf`
 - **Shared BLE protocol:** [`protocol/PROTOCOL.md`](protocol/PROTOCOL.md) and [`protocol/test_vectors.json`](protocol/test_vectors.json) — 256-bit PSK, rotating 8-byte TRNG nonce + monotonic counter, truncated 16-byte `HMAC-SHA256` verified in constant time, 9 opcodes, `11.8 V` LVD lockout (`> 12.1 V` hysteresis clear), and optional `PACIFICA_D1_VF_MV` diode-drop calibration.
 - **CI & `.uf2` artifact:** [`.github/workflows/firmware.yml`](.github/workflows/firmware.yml) runs `rustfmt`, host unit tests, host + `thumbv7em-none-eabihf` `clippy -D warnings`, a fail-closed missing-PSK check, an ephemeral-key provisioned build check (not uploaded), and uploads the verified **unprovisioned** `pacifica-key-uf2-unprovisioned` artifact (`pacifica_key.uf2` + `.sha256`). The CI artifact intentionally embeds **no secret** and rejects commands with `ERR_UNPROVISIONED`; build locally with `PACIFICA_PSK_FILE` before flashing your vehicle (see [`firmware/README.md`](firmware/README.md)).
 
-## iOS App (`ios/`)
+## iOS & watchOS Apps (`ios/`)
 
-Native SwiftUI iOS 17+ companion app (**PacificaKey**, generated via XcodeGen from [`ios/project.yml`](ios/project.yml)), documented in [`ios/README.md`](ios/README.md):
+Native SwiftUI iOS 17+ (**PacificaKey**) and embedded watchOS 10+ (**PacificaKeyWatch**) companion apps (generated via XcodeGen from [`ios/project.yml`](ios/project.yml)), documented in [`ios/README.md`](ios/README.md):
 
-- **Features:** CoreBluetooth `bluetooth-central` state restoration and auto-reconnect, serialized challenge-response command queue, Keychain-stored 256-bit PSK (hex paste or `pacificakey://psk?v=1&key=...` QR scanner), live 12 V battery/LVD status & Drive Mode countdown, 6-button haptic grid + `FOB_POWER(0)` emergency kill, opt-in RSSI proximity engine (median + EMA, hysteresis, dwell, cooldown), and 6 Siri/Shortcuts `AppIntent`s.
-- **Tests & TestFlight CI:** `23` `XCTest`s in [`ios/PacificaKeyTests/`](ios/PacificaKeyTests/) validate directly against [`protocol/test_vectors.json`](protocol/test_vectors.json) and the proximity state machine. [`.github/workflows/ios-testflight.yml`](.github/workflows/ios-testflight.yml) runs `build-and-test` on `macos-15` (Xcode 26+, iPhone 16 Simulator, zero secrets required) and a `testflight` upload job that skips cleanly until App Store Connect signing secrets are configured — follow [`docs/TESTFLIGHT_SETUP.md`](docs/TESTFLIGHT_SETUP.md) to enable TestFlight builds.
+- **iOS features:** CoreBluetooth `bluetooth-central` state restoration and auto-reconnect, serialized challenge-response command queue, Keychain-stored 256-bit PSK (hex paste or `pacificakey://psk?v=1&key=...` QR scanner), live 12 V battery/LVD status & Drive Mode countdown, 6-button haptic grid + `FOB_POWER(0)` emergency kill, opt-in RSSI proximity engine (median + EMA, hysteresis, dwell, cooldown), and 6 Siri/Shortcuts `AppIntent`s.
+- **watchOS 10+ companion & wrist Siri:** Embedded `PacificaKeyWatch` (`com.danielsuo.pacificakey.watchkitapp`) shares the same protocol, Keychain, BLE manager, and all 6 Siri / Shortcuts / Action Button `AppIntent`s directly on Apple Watch (e.g., *"Hey Siri, unlock Pacifica with PacificaKey"*). `WatchConnectivity` automatically syncs PSK saves/deletions from iPhone into the Watch's local Keychain (plus manual **Sync Key to Watch** / **Refresh**) so the Watch connects directly over CoreBluetooth when the iPhone is off or out of range, with wrist-sized controls, Remote Start confirmation, `WKInterfaceDevice` haptics, and `FOB_POWER(0)` emergency kill.
+- **Tests & TestFlight CI:** `32` `XCTest`s in [`ios/PacificaKeyTests/`](ios/PacificaKeyTests/) validate directly against [`protocol/test_vectors.json`](protocol/test_vectors.json), the proximity state machine, and `WatchKeySync` payload encoding/validation/ordering. [`.github/workflows/ios-testflight.yml`](.github/workflows/ios-testflight.yml) runs `build-and-test` on `macos-15` (Xcode 26+, iPhone 16 Simulator tests + auto-detected Apple Watch Simulator build, zero secrets required) and a single-bundle `testflight` upload job that skips cleanly until the 8 App Store Connect signing secrets (including `WATCH_PROVISIONING_PROFILE_BASE64`) are configured — follow [`docs/TESTFLIGHT_SETUP.md`](docs/TESTFLIGHT_SETUP.md) to enable TestFlight builds.
 
 ---
 
@@ -154,7 +155,7 @@ Key settings: `FR-4`, `2` layers, `40 × 37 mm`, Qty `5`, `1.6 mm`, `1 oz`, **Te
 ```text
 .github/workflows/
   firmware.yml                          # Rust fmt, tests, clippy, PSK gate & UF2 artifact CI
-  ios-testflight.yml                    # macOS XcodeGen + XCTest CI & secret-gated TestFlight upload
+  ios-testflight.yml                    # macOS XcodeGen, iOS XCTest, watchOS build & TestFlight upload
 protocol/
   PROTOCOL.md                           # Canonical BLE GATT & HMAC-SHA256 framing spec
   test_vectors.json                     # Shared deterministic vectors (Rust & Swift XCTests)
@@ -164,10 +165,11 @@ firmware/
   uf2/                                  # Strict ELF32 -> UF2 converter/verifier (pacifica-uf2)
   README.md                             # Pinout, safety behavior, PSK provisioning & flashing guide
 ios/
-  PacificaKey/                          # SwiftUI iOS 17+ app (BLE, Keychain, Proximity, App Intents)
-  PacificaKeyTests/                     # 23 XCTests (protocol vectors & proximity state machine)
+  PacificaKey/                          # SwiftUI iOS 17+ app & shared BLE/Keychain/WatchSync/Intents core
+  PacificaKeyWatch/                     # Embedded SwiftUI watchOS 10+ companion app (standalone BLE + Siri)
+  PacificaKeyTests/                     # 32 XCTests (protocol vectors, proximity & WatchKeySync)
   project.yml                           # XcodeGen project spec (plus ExportOptions.plist & AppIcon.svg)
-  README.md                             # Local iOS build, test & pairing guide
+  README.md                             # Local iOS/watchOS build, test & pairing guide
 cad/
   pacifica_full_fitment_plate_x1c.3mf   # 1-plate, 11-part, support-free PLA fitment set (12 mm)
   pacifica_obd_fob_box_x1c.3mf          # 4-plate X1C project (3 mm & 12 mm ASA + PLA dummies)
@@ -189,4 +191,4 @@ docs/
 
 ## License
 
-[MIT](LICENSE) — Copyright (c) 2026 Daniel Suo. The MIT license applies to the original CAD, PCB, firmware, iOS app, and documentation; annotated third-party reference stills in [`docs/images/pacifica_obd_fitment_overlay.png`](docs/images/pacifica_obd_fitment_overlay.png) (CarCareKiosk / YouTube `ufmcAuftMK0`) and [`docs/images/fig4_fcc_fob_annotated.png`](docs/images/fig4_fcc_fob_annotated.png) (FCC ID `M3N-97395900` filing) remain attributed to their respective sources.
+[MIT](LICENSE) — Copyright (c) 2026 Daniel Suo. The MIT license applies to the original CAD, PCB, firmware, iOS/watchOS apps, and documentation; annotated third-party reference stills in [`docs/images/pacifica_obd_fitment_overlay.png`](docs/images/pacifica_obd_fitment_overlay.png) (CarCareKiosk / YouTube `ufmcAuftMK0`) and [`docs/images/fig4_fcc_fob_annotated.png`](docs/images/fig4_fcc_fob_annotated.png) (FCC ID `M3N-97395900` filing) remain attributed to their respective sources.

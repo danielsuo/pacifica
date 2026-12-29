@@ -54,9 +54,9 @@ protocol PSKStoring {
   func delete() throws
 }
 
-/// Stores the 32-byte BLE HMAC-SHA256 PSK in the iOS Keychain using
+/// Stores the 32-byte BLE HMAC-SHA256 PSK in the local iOS/watchOS Keychain using
 /// `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` so background BLE restoration and App Intents
-/// can authenticate after first unlock without ever migrating the key off-device or syncing it to
+/// can authenticate after first unlock without migrating the key via backups or syncing it to
 /// iCloud.
 struct KeychainPSKStore: PSKStoring, Sendable {
   static let keyLength = 32

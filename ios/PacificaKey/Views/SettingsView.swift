@@ -6,6 +6,7 @@ import UIKit
 struct SettingsView: View {
   var ble: BLEKeyManager
   @Bindable var settings: AppSettings
+  var watchSync: WatchKeySync = .shared
 
   @Environment(\.dismiss) private var dismiss
   @State private var hexInput = ""
@@ -22,6 +23,9 @@ struct SettingsView: View {
     NavigationStack {
       Form {
         pairingKeySection
+        if watchSync.isSupported {
+          appleWatchSection
+        }
         proximitySection
         vehicleConfigSection
         safetySection
@@ -145,7 +149,34 @@ struct SettingsView: View {
       Text("Pairing Key (32-Byte PSK)")
     } footer: {
       Text(
-        "Stored locally in the iOS Keychain (this device only, never synced to iCloud). Accepts raw 64-character hex or pacificakey://psk?v=1&key=<hex>."
+        "Stored locally in the iOS Keychain (this device only, never synced to iCloud) and copied directly to a paired Apple Watch running PacificaKey. Accepts raw 64-character hex or pacificakey://psk?v=1&key=<hex>."
+      )
+    }
+  }
+
+  // MARK: - Apple Watch
+
+  private var appleWatchSection: some View {
+    Section {
+      LabeledContent("Watch Status", value: watchSync.companionStatusLabel)
+
+      Button {
+        watchSync.syncCurrentKey(userInitiated: true)
+      } label: {
+        Label("Sync Key to Watch", systemImage: "applewatch.radiowaves.left.and.right")
+      }
+      .disabled(!ble.hasPSK || !watchSync.canSyncToWatch)
+
+      if let message = watchSync.statusMessage {
+        Text(message)
+          .font(.caption)
+          .foregroundStyle(watchSync.statusIsError ? Color.red : Color.secondary)
+      }
+    } header: {
+      Text("Apple Watch")
+    } footer: {
+      Text(
+        "Saving or removing the pairing key syncs automatically over WatchConnectivity so your Apple Watch can connect directly over BLE and run Siri shortcuts without your iPhone nearby."
       )
     }
   }
@@ -337,6 +368,7 @@ struct SettingsView: View {
       revealKeyInput = false
       keyStatusMessage = "Pairing key saved to Keychain."
       keyStatusIsError = false
+      watchSync.syncCurrentKey(userInitiated: false)
     } catch {
       keyStatusMessage = error.localizedDescription
       keyStatusIsError = true
@@ -348,6 +380,7 @@ struct SettingsView: View {
       try ble.deletePSK()
       keyStatusMessage = "Pairing key removed."
       keyStatusIsError = false
+      watchSync.syncCurrentKey(userInitiated: false)
     } catch {
       keyStatusMessage = error.localizedDescription
       keyStatusIsError = true

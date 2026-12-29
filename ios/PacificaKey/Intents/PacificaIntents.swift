@@ -6,6 +6,12 @@ private enum PacificaIntentRunner {
 
   @MainActor
   static func run(_ command: PacificaCommand, successMessage: String) async throws -> IntentDialog {
+    #if os(watchOS)
+      if !BLEKeyManager.shared.hasPSK {
+        WatchKeySync.shared.start()
+        WatchKeySync.shared.refreshFromReceivedContext()
+      }
+    #endif
     _ = try await BLEKeyManager.shared.send(
       command,
       waitForConnection: connectionWaitSeconds

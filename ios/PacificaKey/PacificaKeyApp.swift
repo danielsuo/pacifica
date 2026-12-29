@@ -8,6 +8,7 @@ struct PacificaKeyApp: App {
 
   init() {
     BLEKeyManager.shared.start()
+    WatchKeySync.shared.start()
   }
 
   var body: some Scene {

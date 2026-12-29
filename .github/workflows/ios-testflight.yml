@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   build-and-test:
-    name: Build & Test (iOS Simulator)
+    name: Build & Test (iOS & watchOS Simulators)
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -56,6 +56,7 @@ jobs:
           fi
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk watchos --show-sdk-version
 
       - name: Validate plists, assets & protocol vectors
         run: |
@@ -64,12 +65,17 @@ jobs:
           plutil -lint \
             ios/PacificaKey/Info.plist \
             ios/PacificaKey/PrivacyInfo.xcprivacy \
+            ios/PacificaKeyWatch/Info.plist \
+            ios/PacificaKeyWatch/PrivacyInfo.xcprivacy \
             ios/ExportOptions.plist
-          ICON="ios/PacificaKey/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
-          sips -g pixelWidth -g pixelHeight -g hasAlpha "$ICON"
-          sips -g pixelWidth "$ICON" | grep -q "pixelWidth: 1024"
-          sips -g pixelHeight "$ICON" | grep -q "pixelHeight: 1024"
-          sips -g hasAlpha "$ICON" | grep -q "hasAlpha: no"
+          for ICON in \
+            "ios/PacificaKey/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png" \
+            "ios/PacificaKeyWatch/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"; do
+            sips -g pixelWidth -g pixelHeight -g hasAlpha "$ICON"
+            sips -g pixelWidth "$ICON" | grep -q "pixelWidth: 1024"
+            sips -g pixelHeight "$ICON" | grep -q "pixelHeight: 1024"
+            sips -g hasAlpha "$ICON" | grep -q "hasAlpha: no"
+          done
 
       - name: Install XcodeGen
         env:
@@ -87,6 +93,24 @@ jobs:
           set -euo pipefail
           xcodegen generate --spec ios/project.yml
           plutil -lint ios/PacificaKey.xcodeproj/project.pbxproj
+          grep -q "Embed Watch Content" ios/PacificaKey.xcodeproj/project.pbxproj
+          IOS_SETTINGS="$(xcodebuild -showBuildSettings \
+            -project ios/PacificaKey.xcodeproj \
+            -target PacificaKey \
+            -configuration Release \
+            IOS_PROVISIONING_PROFILE_SPECIFIER=ios-profile-check \
+            WATCH_PROVISIONING_PROFILE_SPECIFIER=watch-profile-check)"
+          WATCH_SETTINGS="$(xcodebuild -showBuildSettings \
+            -project ios/PacificaKey.xcodeproj \
+            -target PacificaKeyWatch \
+            -configuration Release \
+            IOS_PROVISIONING_PROFILE_SPECIFIER=ios-profile-check \
+            WATCH_PROVISIONING_PROFILE_SPECIFIER=watch-profile-check)"
+          grep -qE '^[[:space:]]+PROVISIONING_PROFILE_SPECIFIER = ios-profile-check$' <<<"${IOS_SETTINGS}"
+          grep -qE '^[[:space:]]+TARGETED_DEVICE_FAMILY = 1$' <<<"${IOS_SETTINGS}"
+          grep -qE '^[[:space:]]+PROVISIONING_PROFILE_SPECIFIER = watch-profile-check$' <<<"${WATCH_SETTINGS}"
+          grep -qE '^[[:space:]]+TARGETED_DEVICE_FAMILY = 4$' <<<"${WATCH_SETTINGS}"
+          grep -qE '^[[:space:]]+SKIP_INSTALL = YES$' <<<"${WATCH_SETTINGS}"
 
       - name: Run unit tests on iPhone 16 Simulator
         run: |
@@ -125,6 +149,51 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO
 
+      - name: Build watchOS app on Apple Watch Simulator
+        run: |
+          set -euo pipefail
+          WATCH_DEST="$(python3 - <<'PY'
+          import json, re, subprocess
+          raw = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"])
+          data = json.loads(raw)
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              m = re.search(r"SimRuntime\.watchOS-(\d+(?:-\d+)*)$", runtime)
+              if not m:
+                  continue
+              ver_tuple = tuple(int(p) for p in m.group(1).split("-"))
+              ver_str = ".".join(str(p) for p in ver_tuple)
+              for dev in devices:
+                  name = dev.get("name", "")
+                  if dev.get("isAvailable") and name.startswith("Apple Watch"):
+                      candidates.append((ver_tuple, name, ver_str))
+          if candidates:
+              candidates.sort(reverse=True)
+              _, name, ver_str = candidates[0]
+              print(f"platform=watchOS Simulator,name={name},OS={ver_str}")
+          PY
+          )"
+          if [[ -z "${WATCH_DEST}" ]]; then
+            echo "::error::No available Apple Watch Simulator found via xcrun simctl."
+            xcrun simctl list devices available
+            exit 1
+          fi
+          echo "Using watchOS destination: ${WATCH_DEST}"
+          xcodebuild build \
+            -project ios/PacificaKey.xcodeproj \
+            -scheme PacificaKeyWatch \
+            -destination "${WATCH_DEST}" \
+            -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+          WATCH_APP="${RUNNER_TEMP}/DerivedData/Build/Products/Debug-watchsimulator/PacificaKeyWatch.app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${WATCH_APP}/Info.plist")" = "com.danielsuo.pacificakey.watchkitapp"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :WKCompanionAppBundleIdentifier' "${WATCH_APP}/Info.plist")" = "com.danielsuo.pacificakey"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :WKApplication' "${WATCH_APP}/Info.plist")" = "true"
+          test -s "${WATCH_APP}/PrivacyInfo.xcprivacy"
+          test -d "${WATCH_APP}/Metadata.appintents"
+
       - name: Upload test result bundle on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -159,6 +228,7 @@ jobs:
           IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
           IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
           IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          WATCH_PROVISIONING_PROFILE_BASE64: ${{ secrets.WATCH_PROVISIONING_PROFILE_BASE64 }}
         run: |
           set -euo pipefail
           set +x
@@ -174,7 +244,8 @@ jobs:
             APP_STORE_CONNECT_API_KEY_P8_BASE64 \
             IOS_DIST_CERT_P12_BASE64 \
             IOS_DIST_CERT_PASSWORD \
-            IOS_PROVISIONING_PROFILE_BASE64; do
+            IOS_PROVISIONING_PROFILE_BASE64 \
+            WATCH_PROVISIONING_PROFILE_BASE64; do
             if [[ -z "${!name}" ]]; then
               missing+=("${name}")
             fi
@@ -230,7 +301,7 @@ jobs:
           fi
           xcodegen generate --spec ios/project.yml
 
-      - name: Install signing certificate, provisioning profile & API key
+      - name: Install signing certificate, provisioning profiles & API key
         id: signing
         if: steps.secrets_check.outputs.configured == 'true'
         env:
@@ -241,6 +312,7 @@ jobs:
           IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
           IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
           IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          WATCH_PROVISIONING_PROFILE_BASE64: ${{ secrets.WATCH_PROVISIONING_PROFILE_BASE64 }}
         run: |
           set -euo pipefail
           set +x
@@ -263,16 +335,18 @@ jobs:
           mkdir -p "${SIGNING_DIR}"
           CERT_PATH="${SIGNING_DIR}/dist.p12"
           PROFILE_PATH="${SIGNING_DIR}/PacificaKey.mobileprovision"
+          WATCH_PROFILE_PATH="${SIGNING_DIR}/PacificaKeyWatch.mobileprovision"
           API_KEY_PATH="${SIGNING_DIR}/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8"
           KEYCHAIN_PATH="${SIGNING_DIR}/pacifica-build.keychain-db"
           EXPORT_OPTIONS_PATH="${SIGNING_DIR}/ExportOptions.plist"
 
-          python3 - "${CERT_PATH}" "${PROFILE_PATH}" "${API_KEY_PATH}" <<'PY'
+          python3 - "${CERT_PATH}" "${PROFILE_PATH}" "${WATCH_PROFILE_PATH}" "${API_KEY_PATH}" <<'PY'
           import base64, os, pathlib, sys
           pairs = [
               ("IOS_DIST_CERT_P12_BASE64", sys.argv[1]),
               ("IOS_PROVISIONING_PROFILE_BASE64", sys.argv[2]),
-              ("APP_STORE_CONNECT_API_KEY_P8_BASE64", sys.argv[3]),
+              ("WATCH_PROVISIONING_PROFILE_BASE64", sys.argv[3]),
+              ("APP_STORE_CONNECT_API_KEY_P8_BASE64", sys.argv[4]),
           ]
           for env_name, out_path in pairs:
               raw = "".join(os.environ[env_name].split())
@@ -315,44 +389,61 @@ jobs:
           security list-keychains -d user -s "${KEYCHAIN_PATH}" "${EXISTING_KEYCHAINS[@]+"${EXISTING_KEYCHAINS[@]}"}"
           security find-identity -v -p codesigning "${KEYCHAIN_PATH}"
 
-          # Parse provisioning profile UUID & Name and render ExportOptions.plist.
+          # Parse iOS & watchOS provisioning profile UUIDs/Names and render ExportOptions.plist.
           security cms -D -i "${PROFILE_PATH}" > "${SIGNING_DIR}/profile.plist"
+          security cms -D -i "${WATCH_PROFILE_PATH}" > "${SIGNING_DIR}/watch_profile.plist"
           python3 - \
             "${SIGNING_DIR}/profile.plist" \
+            "${SIGNING_DIR}/watch_profile.plist" \
             "ios/ExportOptions.plist" \
             "${EXPORT_OPTIONS_PATH}" \
             "${APPLE_TEAM_ID}" \
             "${GITHUB_OUTPUT}" <<'PY'
           import pathlib, plistlib, sys
-          profile_plist, base_export, out_export, team_id, gh_out = sys.argv[1:6]
-          profile = plistlib.loads(pathlib.Path(profile_plist).read_bytes())
-          uuid = profile["UUID"]
-          name = profile["Name"]
-          bundle_id = "com.danielsuo.pacificakey"
-          app_id = profile.get("Entitlements", {}).get("application-identifier", "")
-          expected_app_id = f"{team_id}.{bundle_id}"
-          if app_id != expected_app_id:
-              raise SystemExit(
-                  f"error: provisioning profile application-identifier {app_id!r} != {expected_app_id!r}"
-              )
+          ios_plist, watch_plist, base_export, out_export, team_id, gh_out = sys.argv[1:7]
+
+          def load_profile(path, bundle_id):
+              profile = plistlib.loads(pathlib.Path(path).read_bytes())
+              uuid = profile["UUID"]
+              name = profile["Name"]
+              app_id = profile.get("Entitlements", {}).get("application-identifier", "")
+              expected_app_id = f"{team_id}.{bundle_id}"
+              if app_id != expected_app_id:
+                  raise SystemExit(
+                      f"error: provisioning profile application-identifier {app_id!r} != {expected_app_id!r}"
+                  )
+              if any(ch in uuid or ch in name for ch in ("\r", "\n")):
+                  raise SystemExit("error: provisioning profile UUID/Name contains newline")
+              return uuid, name
+
+          ios_bundle_id = "com.danielsuo.pacificakey"
+          watch_bundle_id = "com.danielsuo.pacificakey.watchkitapp"
+          ios_uuid, ios_name = load_profile(ios_plist, ios_bundle_id)
+          watch_uuid, watch_name = load_profile(watch_plist, watch_bundle_id)
+
           opts = plistlib.loads(pathlib.Path(base_export).read_bytes())
           opts["teamID"] = team_id
-          opts["provisioningProfiles"] = {bundle_id: name}
+          opts["provisioningProfiles"] = {
+              ios_bundle_id: ios_name,
+              watch_bundle_id: watch_name,
+          }
           pathlib.Path(out_export).write_bytes(plistlib.dumps(opts, fmt=plistlib.FMT_XML))
-          if any(ch in uuid or ch in name for ch in ("\r", "\n")):
-              raise SystemExit("error: provisioning profile UUID/Name contains newline")
           with open(gh_out, "a", encoding="utf-8") as fh:
-              fh.write(f"profile_uuid={uuid}\n")
-              fh.write(f"profile_name={name}\n")
+              fh.write(f"profile_uuid={ios_uuid}\n")
+              fh.write(f"profile_name={ios_name}\n")
+              fh.write(f"watch_profile_uuid={watch_uuid}\n")
+              fh.write(f"watch_profile_name={watch_name}\n")
           PY
 
           PROFILE_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "${SIGNING_DIR}/profile.plist")"
+          WATCH_PROFILE_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "${SIGNING_DIR}/watch_profile.plist")"
           # Install in both Xcode 16+ and legacy provisioning profile directories.
           for dir in \
             "${HOME}/Library/Developer/Xcode/UserData/Provisioning Profiles" \
             "${HOME}/Library/MobileDevice/Provisioning Profiles"; do
             mkdir -p "${dir}"
             cp "${PROFILE_PATH}" "${dir}/${PROFILE_UUID}.mobileprovision"
+            cp "${WATCH_PROFILE_PATH}" "${dir}/${WATCH_PROFILE_UUID}.mobileprovision"
           done
 
           {
@@ -368,6 +459,7 @@ jobs:
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           PROFILE_NAME: ${{ steps.signing.outputs.profile_name }}
+          WATCH_PROFILE_NAME: ${{ steps.signing.outputs.watch_profile_name }}
           API_KEY_PATH: ${{ steps.signing.outputs.api_key_path }}
           EXPORT_OPTIONS_PATH: ${{ steps.signing.outputs.export_options_path }}
           RAW_REF: ${{ github.ref }}
@@ -405,16 +497,27 @@ jobs:
             CODE_SIGN_STYLE=Manual \
             DEVELOPMENT_TEAM="${APPLE_TEAM_ID}" \
             CODE_SIGN_IDENTITY="Apple Distribution" \
-            PROVISIONING_PROFILE_SPECIFIER="${PROFILE_NAME}" \
+            IOS_PROVISIONING_PROFILE_SPECIFIER="${PROFILE_NAME}" \
+            WATCH_PROVISIONING_PROFILE_SPECIFIER="${WATCH_PROFILE_NAME}" \
             CURRENT_PROJECT_VERSION="${BUILD_NUMBER}" \
             "${EXTRA_SETTINGS[@]+"${EXTRA_SETTINGS[@]}"}"
 
-          ARCHIVED_PLIST="${ARCHIVE_PATH}/Products/Applications/PacificaKey.app/Info.plist"
+          ARCHIVED_APP="${ARCHIVE_PATH}/Products/Applications/PacificaKey.app"
+          ARCHIVED_PLIST="${ARCHIVED_APP}/Info.plist"
           ACTUAL_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${ARCHIVED_PLIST}")"
+          ACTUAL_SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${ARCHIVED_PLIST}")"
           ACTUAL_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${ARCHIVED_PLIST}")"
           test "${ACTUAL_BUILD}" = "${BUILD_NUMBER}"
           test "${ACTUAL_BUNDLE_ID}" = "com.danielsuo.pacificakey"
-          test -s "${ARCHIVE_PATH}/Products/Applications/PacificaKey.app/PrivacyInfo.xcprivacy"
+          test -s "${ARCHIVED_APP}/PrivacyInfo.xcprivacy"
+
+          ARCHIVED_WATCH_APP="${ARCHIVED_APP}/Watch/PacificaKeyWatch.app"
+          ARCHIVED_WATCH_PLIST="${ARCHIVED_WATCH_APP}/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${ARCHIVED_WATCH_PLIST}")" = "${BUILD_NUMBER}"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${ARCHIVED_WATCH_PLIST}")" = "${ACTUAL_SHORT_VER}"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${ARCHIVED_WATCH_PLIST}")" = "com.danielsuo.pacificakey.watchkitapp"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :WKCompanionAppBundleIdentifier' "${ARCHIVED_WATCH_PLIST}")" = "com.danielsuo.pacificakey"
+          test -s "${ARCHIVED_WATCH_APP}/PrivacyInfo.xcprivacy"
 
           xcodebuild -exportArchive \
             -archivePath "${ARCHIVE_PATH}" \
@@ -429,6 +532,7 @@ jobs:
         env:
           KEYCHAIN_PATH: ${{ steps.signing.outputs.keychain_path }}
           PROFILE_UUID: ${{ steps.signing.outputs.profile_uuid }}
+          WATCH_PROFILE_UUID: ${{ steps.signing.outputs.watch_profile_uuid }}
         run: |
           set -uo pipefail
           set +x
@@ -446,9 +550,11 @@ jobs:
           if [[ -f "${KC}" ]]; then
             security delete-keychain "${KC}" || true
           fi
-          if [[ -n "${PROFILE_UUID}" ]]; then
-            rm -f \
-              "${HOME}/Library/Developer/Xcode/UserData/Provisioning Profiles/${PROFILE_UUID}.mobileprovision" \
-              "${HOME}/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
-          fi
+          for uuid in "${PROFILE_UUID}" "${WATCH_PROFILE_UUID}"; do
+            if [[ -n "${uuid}" ]]; then
+              rm -f \
+                "${HOME}/Library/Developer/Xcode/UserData/Provisioning Profiles/${uuid}.mobileprovision" \
+                "${HOME}/Library/MobileDevice/Provisioning Profiles/${uuid}.mobileprovision"
+            fi
+          done
           rm -rf "${SIGNING_DIR}"

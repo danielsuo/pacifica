@@ -577,18 +577,7 @@ struct DashboardView: View {
   // MARK: - Actions & Formatting
 
   private func canSend(_ command: PacificaCommand) -> Bool {
-    guard ble.connectionState.isReady, ble.hasPSK else { return false }
-    if command == .fobPower(enabled: false) {
-      // Safe emergency kill is always honored, even while busy or in LVD lockout.
-      return true
-    }
-    if ble.status?.isLVDActive == true, command.isBlockedByLVD {
-      return false
-    }
-    if ble.status?.isBusy == true || ble.activeCommand != nil {
-      return false
-    }
-    return true
+    ble.canSend(command)
   }
 
   private func trigger(_ command: PacificaCommand) {
