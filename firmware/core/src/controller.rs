@@ -22,11 +22,59 @@ pub const PULSE_GAP_MS: u64 = 300;
 /// before cutting power on `LOCK` or non-drive-session auxiliary presses.
 pub const POST_PULSE_HOLD_MS: u64 = 1_500;
 
-/// Normal disconnected BLE advertising interval (`1000 ms` in `0.625 ms` units).
+/// Normal BLE advertising interval (`1000 ms` in `0.625 ms` units), used
+/// whenever fewer than [`MAX_SESSIONS`] centrals are connected.
 pub const ADV_INTERVAL_NORMAL_UNITS: u32 = 1_600;
 
-/// LVD lockout disconnected BLE advertising interval (`4000 ms` in `0.625 ms` units).
+/// LVD lockout BLE advertising interval (`4000 ms` in `0.625 ms` units), used
+/// whenever fewer than [`MAX_SESSIONS`] centrals are connected.
 pub const ADV_INTERVAL_LVD_UNITS: u32 = 6_400;
+
+/// Maximum simultaneous BLE central sessions (e.g., 2 iPhones + 2 Apple Watches).
+pub const MAX_SESSIONS: usize = 4;
+
+/// Bounded index (`0..MAX_SESSIONS`) identifying one concurrent BLE session slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionSlot(u8);
+
+impl SessionSlot {
+    /// All valid session slots in ascending order.
+    pub const ALL: [Self; MAX_SESSIONS] = [Self(0), Self(1), Self(2), Self(3)];
+
+    /// Constructs a [`SessionSlot`] if `index < MAX_SESSIONS`.
+    pub const fn new(index: usize) -> Option<Self> {
+        if index < MAX_SESSIONS {
+            Some(Self(index as u8))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the underlying slot index in `0..MAX_SESSIONS`.
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Per-connection authentication, replay, and reporting state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Session {
+    active: bool,
+    nonce: Option<[u8; NONCE_LEN]>,
+    last_counter: u32,
+    last_status: StatusCode,
+    last_rssi: i8,
+}
+
+impl Session {
+    const EMPTY: Self = Self {
+        active: false,
+        nonce: None,
+        last_counter: 0,
+        last_status: StatusCode::Ok,
+        last_rssi: RSSI_UNAVAILABLE,
+    };
+}
 
 /// The six isolated `TLP172AM` PhotoMOS channels on carrier PCB v2.0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +190,19 @@ pub struct CommandOutcome {
     pub status: StatusCode,
     pub challenge_rotated: bool,
     pub outputs_changed: bool,
+    /// `true` when shared hardware/status state (outputs, flags, drive/hold
+    /// deadline, or runtime config) changed, indicating `Status` should be
+    /// fanned out to all other subscribed connections.
+    pub shared_status_changed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SharedSnapshot {
+    outputs: Outputs,
+    flags: StatusFlags,
+    drive_deadline_ms: Option<u64>,
+    hold_deadline_ms: Option<u64>,
+    config: RuntimeConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,10 +212,14 @@ pub struct VbatOutcome {
 }
 
 /// Complete deterministic controller state machine.
+///
+/// Up to [`MAX_SESSIONS`] concurrent BLE connections hold independent
+/// challenge nonces, monotonic replay counters, `last_status`, and `last_rssi`,
+/// while sharing a single mutually exclusive fob/relay, LVD, and drive-timer
+/// state machine.
 pub struct Controller {
     psk: Option<[u8; PSK_LEN]>,
-    nonce: Option<[u8; NONCE_LEN]>,
-    last_counter: u32,
+    sessions: [Session; MAX_SESSIONS],
     config: RuntimeConfig,
     lvd: LvdMonitor,
     fob_pwr: bool,
@@ -163,17 +228,15 @@ pub struct Controller {
     hold_deadline_ms: Option<u64>,
     seq: SeqPhase,
     last_status: StatusCode,
-    last_rssi: i8,
 }
 
 impl Controller {
     /// Creates a new controller in the strictly fail-safe boot-off state
-    /// (`FOB_EN = LOW`, all relays LOW, no active nonce until rotated).
+    /// (`FOB_EN = LOW`, all relays LOW, no active sessions or nonces).
     pub const fn new(psk: Option<[u8; PSK_LEN]>) -> Self {
         Self {
             psk,
-            nonce: None,
-            last_counter: 0,
+            sessions: [Session::EMPTY; MAX_SESSIONS],
             config: RuntimeConfig {
                 drive_timeout_s: DEFAULT_DRIVE_TIMEOUT_S,
                 lvd_mv: DEFAULT_LVD_MV,
@@ -185,7 +248,6 @@ impl Controller {
             hold_deadline_ms: None,
             seq: SeqPhase::Idle,
             last_status: StatusCode::Ok,
-            last_rssi: RSSI_UNAVAILABLE,
         }
     }
 
@@ -213,12 +275,29 @@ impl Controller {
         self.drive_deadline_ms.is_some()
     }
 
-    pub const fn last_counter(&self) -> u32 {
-        self.last_counter
+    pub const fn is_connected(&self, slot: SessionSlot) -> bool {
+        self.sessions[slot.index()].active
     }
 
-    pub const fn last_status(&self) -> StatusCode {
-        self.last_status
+    /// Number of currently active BLE session slots (`0..=MAX_SESSIONS`).
+    pub fn active_sessions(&self) -> usize {
+        self.sessions.iter().filter(|s| s.active).count()
+    }
+
+    /// Returns the lowest-indexed inactive slot, or `None` when all
+    /// [`MAX_SESSIONS`] slots are occupied.
+    pub fn allocate_slot(&self) -> Option<SessionSlot> {
+        SessionSlot::ALL
+            .into_iter()
+            .find(|&slot| !self.sessions[slot.index()].active)
+    }
+
+    pub const fn last_counter(&self, slot: SessionSlot) -> u32 {
+        self.sessions[slot.index()].last_counter
+    }
+
+    pub const fn last_status(&self, slot: SessionSlot) -> StatusCode {
+        self.sessions[slot.index()].last_status
     }
 
     pub const fn adv_interval_units(&self) -> u32 {
@@ -243,30 +322,60 @@ impl Controller {
         }
     }
 
-    /// Sets a fresh connection nonce (or `None` to fail closed if TRNG failed).
-    pub fn on_connect(&mut self, fresh_nonce: Option<[u8; NONCE_LEN]>) {
-        self.nonce = fresh_nonce;
-        self.last_rssi = RSSI_UNAVAILABLE;
+    /// Opens `slot` with a fresh connection nonce (or `None` to fail closed if
+    /// TRNG failed), leaving all other slots untouched.
+    ///
+    /// Preserves `slot`'s `last_counter` monotonically across reconnects within
+    /// a boot; clients adopt `max(local_next_counter, challenge.min_counter)`.
+    pub fn on_connect(&mut self, slot: SessionSlot, fresh_nonce: Option<[u8; NONCE_LEN]>) {
+        let session = &mut self.sessions[slot.index()];
+        session.active = true;
+        session.nonce = fresh_nonce;
+        session.last_status = StatusCode::Ok;
+        session.last_rssi = RSSI_UNAVAILABLE;
     }
 
-    /// Invalidates the session nonce and clears connection RSSI on disconnect.
-    /// Does not abruptly kill an active drive session (the drive timer handles
-    /// automatic cutoff, and a new connection gets a fresh nonce).
-    pub fn on_disconnect(&mut self) {
-        self.nonce = None;
-        self.last_rssi = RSSI_UNAVAILABLE;
+    /// Releases `slot`, invalidating its session nonce and clearing its RSSI
+    /// and per-session `last_status`. Does not disturb other active slots or
+    /// abruptly kill an active drive session (the drive timer handles automatic
+    /// cutoff, and a new connection gets a fresh nonce).
+    pub fn on_disconnect(&mut self, slot: SessionSlot) {
+        let session = &mut self.sessions[slot.index()];
+        session.active = false;
+        session.nonce = None;
+        session.last_status = StatusCode::Ok;
+        session.last_rssi = RSSI_UNAVAILABLE;
     }
 
-    pub fn set_rssi(&mut self, rssi: Option<i8>) {
-        self.last_rssi = rssi.unwrap_or(RSSI_UNAVAILABLE);
+    /// Updates the peripheral-measured RSSI for an active `slot`.
+    pub fn set_rssi(&mut self, slot: SessionSlot, rssi: Option<i8>) {
+        let session = &mut self.sessions[slot.index()];
+        if session.active {
+            session.last_rssi = rssi.unwrap_or(RSSI_UNAVAILABLE);
+        }
     }
 
-    /// Returns the current `Challenge` frame if a valid nonce is active.
-    pub const fn challenge(&self) -> Option<ChallengeFrame> {
-        match self.nonce {
+    /// Returns the strongest valid RSSI (in dBm) across all active sessions, or
+    /// [`RSSI_UNAVAILABLE`] (`127`) if no active session has a measurement.
+    pub fn strongest_rssi(&self) -> i8 {
+        self.sessions
+            .iter()
+            .filter(|s| s.active && s.last_rssi != RSSI_UNAVAILABLE)
+            .map(|s| s.last_rssi)
+            .max()
+            .unwrap_or(RSSI_UNAVAILABLE)
+    }
+
+    /// Returns `slot`'s current `Challenge` frame if it is active with a valid nonce.
+    pub const fn challenge(&self, slot: SessionSlot) -> Option<ChallengeFrame> {
+        let session = &self.sessions[slot.index()];
+        if !session.active {
+            return None;
+        }
+        match session.nonce {
             Some(nonce) => Some(ChallengeFrame {
                 nonce,
-                min_counter: self.last_counter.saturating_add(1),
+                min_counter: session.last_counter.saturating_add(1),
             }),
             None => None,
         }
@@ -386,58 +495,86 @@ impl Controller {
         }
     }
 
-    /// Verifies and executes a raw BLE `Command` frame.
+    const fn shared_snapshot(&self) -> SharedSnapshot {
+        SharedSnapshot {
+            outputs: self.outputs(),
+            flags: self.status_flags(),
+            drive_deadline_ms: self.drive_deadline_ms,
+            hold_deadline_ms: self.hold_deadline_ms,
+            config: self.config,
+        }
+    }
+
+    /// Verifies and executes a raw BLE `Command` frame received on `slot`.
     ///
     /// `next_nonce` is invoked only after framing, version, HMAC-SHA256, and
-    /// monotonic counter verification all succeed. If it returns `None`, the
-    /// active nonce is invalidated and the command fails closed with
-    /// [`StatusCode::ErrInternal`].
-    pub fn handle_command<F>(&mut self, frame: &[u8], now_ms: u64, next_nonce: F) -> CommandOutcome
+    /// monotonic counter verification all succeed against `slot`'s session. If
+    /// it returns `None`, only `slot`'s active nonce is invalidated and the
+    /// command fails closed with [`StatusCode::ErrInternal`].
+    pub fn handle_command<F>(
+        &mut self,
+        slot: SessionSlot,
+        frame: &[u8],
+        now_ms: u64,
+        next_nonce: F,
+    ) -> CommandOutcome
     where
         F: FnOnce() -> Option<[u8; NONCE_LEN]>,
     {
-        let prev_out = self.outputs();
+        let prev = self.shared_snapshot();
         self.tick(now_ms);
 
         let Some(psk) = self.psk.as_ref() else {
-            return self.finish_cmd(StatusCode::ErrUnprovisioned, false, prev_out);
+            return self.finish_cmd(slot, StatusCode::ErrUnprovisioned, false, prev);
         };
-        let Some(nonce) = self.nonce.as_ref() else {
-            return self.finish_cmd(StatusCode::ErrInternal, false, prev_out);
+        let session = &self.sessions[slot.index()];
+        if !session.active {
+            return self.finish_cmd(slot, StatusCode::ErrInternal, false, prev);
+        }
+        let Some(nonce) = session.nonce.as_ref() else {
+            return self.finish_cmd(slot, StatusCode::ErrInternal, false, prev);
         };
 
-        let env = match verify_envelope(psk, nonce, self.last_counter, frame) {
+        let env = match verify_envelope(psk, nonce, session.last_counter, frame) {
             Ok(env) => env,
-            Err(code) => return self.finish_cmd(code, false, prev_out),
+            Err(code) => return self.finish_cmd(slot, code, false, prev),
         };
 
         // Commit anti-replay state before executing so a rejected-while-busy or
         // rejected-while-LVD authenticated frame can never be replayed later.
-        self.last_counter = env.counter;
+        let session = &mut self.sessions[slot.index()];
+        session.last_counter = env.counter;
         let Some(fresh) = next_nonce() else {
-            self.nonce = None;
-            return self.finish_cmd(StatusCode::ErrInternal, false, prev_out);
+            session.nonce = None;
+            return self.finish_cmd(slot, StatusCode::ErrInternal, false, prev);
         };
-        self.nonce = Some(fresh);
+        session.nonce = Some(fresh);
 
         let status = match Command::decode(env.opcode, env.payload) {
             Ok(cmd) => self.execute_command(cmd, now_ms),
             Err(code) => code,
         };
-        self.finish_cmd(status, true, prev_out)
+        self.finish_cmd(slot, status, true, prev)
     }
 
     fn finish_cmd(
         &mut self,
+        slot: SessionSlot,
         status: StatusCode,
         challenge_rotated: bool,
-        prev_out: Outputs,
+        prev: SharedSnapshot,
     ) -> CommandOutcome {
+        let session = &mut self.sessions[slot.index()];
+        if session.active {
+            session.last_status = status;
+        }
         self.last_status = status;
+        let after = self.shared_snapshot();
         CommandOutcome {
             status,
             challenge_rotated,
-            outputs_changed: self.outputs() != prev_out,
+            outputs_changed: after.outputs != prev.outputs,
+            shared_status_changed: after != prev,
         }
     }
 
@@ -562,14 +699,32 @@ impl Controller {
         rem_s.min(u16::MAX as u64) as u16
     }
 
+    /// Builds the `Status` frame tailored for `slot` (shared hardware state
+    /// plus `slot`'s own `last_status` and `last_rssi`).
+    pub fn status_frame_for(&self, slot: SessionSlot, now_ms: u64) -> StatusFrame {
+        let session = &self.sessions[slot.index()];
+        self.build_status_frame(now_ms, session.last_status, session.last_rssi)
+    }
+
+    /// Builds an aggregate `Status` frame using the most recent command status
+    /// and [`Self::strongest_rssi`] across all active sessions.
     pub fn status_frame(&self, now_ms: u64) -> StatusFrame {
+        self.build_status_frame(now_ms, self.last_status, self.strongest_rssi())
+    }
+
+    fn build_status_frame(
+        &self,
+        now_ms: u64,
+        last_status: StatusCode,
+        last_rssi: i8,
+    ) -> StatusFrame {
         StatusFrame {
             version: PROTOCOL_VERSION,
             flags: self.status_flags(),
             vbat_mv: self.lvd.last_vbat_mv(),
             fob_rem_s: self.fob_rem_s(now_ms),
-            last_status: self.last_status as u8,
-            last_rssi: self.last_rssi,
+            last_status: last_status as u8,
+            last_rssi,
             uptime_s: (now_ms / 1_000).min(u32::MAX as u64) as u32,
             fw_major: FW_MAJOR,
             fw_minor: FW_MINOR,

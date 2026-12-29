@@ -12,9 +12,9 @@ The shared BLE GATT & HMAC-SHA256 wire contract lives in [`../protocol/PROTOCOL.
 
 | Crate | Target | Purpose |
 |---|---|---|
-| `core/` (`pacifica-core`) | `no_std` (host-tested) | BLE v1 framing, constant-time HMAC-SHA256 (`hmac`/`sha2`/`subtle`), nonce + counter replay guard, SAADC scaling + 5-sample median, 3-sample LVD hysteresis, and mutually exclusive fob power/relay sequencer |
-| `xiao/` (`pacifica-xiao`) | `thumbv7em-none-eabihf` | Seeed XIAO `nRF52840` + SoftDevice `S140 v7.3.0` firmware, fail-LOW `pre_init`/panic/`HardFault`, `H0H1` relay driver, on-demand `40 µs` SAADC, DC/DC + QSPI flash Deep Power-Down (`0xB9`), async BLE GATT server |
-| `uf2/` (`pacifica-uf2`) | host CLI | Strict ELF32 ARM `PT_LOAD` → UF2 converter and verifier (`0xADA52840`, `[0x27000, 0xED000)`, Cortex-M vector table check, SHA-256) |
+| `core/` (`pacifica-core`) | `no_std` (host-tested) | BLE v1 framing, constant-time HMAC-SHA256 (`hmac`/`sha2`/`subtle`), 4-slot per-connection nonce + counter replay guard, SAADC scaling + 5-sample median, 3-sample LVD hysteresis, and mutually exclusive fob power/relay sequencer |
+| `xiao/` (`pacifica-xiao`) | `thumbv7em-none-eabihf` | Seeed XIAO `nRF52840` + SoftDevice `S140 v7.3.0` firmware, fail-LOW `pre_init`/panic/`HardFault`, `H0H1` relay driver, on-demand `40 µs` SAADC, DC/DC + QSPI flash Deep Power-Down (`0xB9`), 4-link async BLE GATT server (`conn_count = 4`) |
+| `uf2/` (`pacifica-uf2`) | host CLI | Strict ELF32 ARM `PT_LOAD` → UF2 converter and verifier (`0xADA52840`, `[0x27000, 0xED000)`, SoftDevice RAM-reservation guard, Cortex-M vector table check, SHA-256) |
 
 ---
 
@@ -30,7 +30,8 @@ Matches Seeed's `Adafruit_nRF52_Arduino` `nrf52840_s140_v7.ld` and `Adafruit_nRF
   - `0x00027000..0x000ED000` — **Application (`792 KiB` / `811,008 B`)**
   - `0x000ED000..0x000F4000` — InternalFS / reserved (`28 KiB`, untouched)
   - `0x000F4000..0x00100000` — Bootloader + MBR/BL settings (`48 KiB`, untouched)
-- **RAM layout:** `0x20008000..0x20040000` (`224 KiB` app; `32 KiB` reserved for `S140` at `0x20000000..0x20008000`).
+- **RAM layout:** `0x20010000..0x20040000` (`192 KiB` app; `64 KiB` reserved for `S140` at `0x20000000..0x20010000` for `conn_count = 4`, `periph_role_count = 4`, `event_length = 6` / `7.5 ms`, `att_mtu = 256`, `hvn_tx_queue_size = 6`, `4` VS UUID slots, and the default `1408 B` attribute table).
+  - *Sizing rationale:* Upstream `nrf-softdevice`'s 6-link `S140 v7.3.0` example (`event_length = 24`, `att_mtu = 256`, `hvn_tx_queue_size = 1`) reports `31,496 B` (`0x20007B08`) on `nRF52840`. Raising `hvn_tx_queue_size` to `6` across `4` links adds roughly `~10 KiB` of TX buffer headroom (past the old `32 KiB` / `0x20008000` boundary), while staying well under both the `64 KiB` reservation and `S140`'s `64 KiB` dynamic-RAM ceiling (`ble.h`). `pacifica-uf2 convert` also rejects any ELF `PT_LOAD` segment whose virtual address overlaps `0x20000000..0x20010000`.
 
 Before first flash, double-tap `RST` and confirm `INFO_UF2.TXT` on the `XIAO-BOOT` (or `XIAO-SENSE`) drive reports `SoftDevice: S140 7.3.0`. (If an older board ever reports `S140 6.x`, update its bootloader via Adafruit's `update-xiao_nrf52840_ble_bootloader-*.uf2` over USB-C first — still no J-Link.)
 
@@ -66,6 +67,7 @@ Onboard low-power hygiene: `P0.14` (`READ_BAT`), `P0.13` (`HICHG`), and RGB LEDs
   - `LOCK`: ends drive session, holds `FOB_EN` HIGH for `1.5 s` after the pulse, then cuts LOW.
   - `LEFT_SLIDE` / `RIGHT_SLIDE` / `LIFTGATE` / `REMOTE_START`: refreshes an active drive session; otherwise holds `FOB_EN` HIGH for `1.5 s` after the second pulse, then cuts LOW.
   - `FOB_POWER(0)`: immediately drops any active relay and cuts `FOB_EN` LOW.
+- **Multi-connection BLE (`conn_count = 4`):** Supports up to `4` simultaneous centrals (e.g., 2 iPhones + 2 Apple Watches) with zero changes to the v1 wire protocol. Connectable `ADV_IND` stays active at `1000 ms` (`4000 ms` in LVD) whenever fewer than `4` slots are occupied, pauses when all `4` slots are full, and resumes immediately when any link drops. Each slot (`0..4`) holds its own rotating 8-byte `nonce`, monotonic `last_counter`, `last_status`, `last_rssi`, and 4-deep command queue (drained round-robin); `Challenge` and `Status` use SoftDevice read authorization (`rd_auth = 1` / `deferred_read`) so both GATT reads and notifications always return the requesting connection's own session values. All 4 slots share the single mutually exclusive relay/fob/LVD/drive-timer state machine, shared state changes fan out `Status` to every subscribed connection, disconnecting one device never disrupts remaining links or an active drive session, and the `2 s` periodic `Status` refresh timer runs only while at least one central is subscribed to `Status` (preserving the `~30 µA` idle advertising budget at `0` connections).
 - **12 V Battery LVD:** Waits `100 ms` (`> 5τ = 83.2 ms`) after boot, then takes a 5-sample median SAADC burst every `60 s` (every `300 s` in LVD), disabling SAADC between bursts. Three consecutive readings `< 11,800 mV` enter LVD lockout (`FOB_EN = LOW`, relays LOW, advertising slowed from `1000 ms` to `4000 ms`). Clears only strictly above `12,100 mV` (`lvd_mv + 300 mV`).
   - **Optional `D1` (`SS2200`) calibration:** `R1` senses `V_PROT` downstream of `D1`. By default `PACIFICA_D1_VF_MV=0` (conservative; trips slightly early by `D1`'s forward drop). Measure `V_BAT − V_PROT` at idle with a DMM and pass `PACIFICA_D1_VF_MV=<mV>` (`0..=1000`, typically `~150–500` depending on load and temperature) at build time if desired.
 

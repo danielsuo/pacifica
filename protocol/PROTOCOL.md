@@ -15,9 +15,11 @@ All multi-byte integers are **little-endian (LE)**.
   - Wire-order (LE) 128-bit UUID bytes: `00 c3 21 f0 b8 e5 1d 9a 92 4f 3e 6b 01 00 4a 7c`
 - **Scan Response (`SCAN_RSP`, 13 bytes ≤ 31 bytes):**
   - Complete Local Name (`0x09`): `PacificaKey`
-- **Advertising Interval:**
-  - Normal idle (disconnected): `1000 ms` (`1600 × 0.625 ms`), connectable scannable undirected
-  - LVD lockout (disconnected): `4000 ms` (`6400 × 0.625 ms`), connectable scannable undirected (lets the app read `lvd` status and `vbat_mv` while minimizing battery draw)
+- **Advertising Interval (active whenever `< 4` centrals are connected):**
+  - Normal: `1000 ms` (`1600 × 0.625 ms`), connectable scannable undirected
+  - LVD lockout: `4000 ms` (`6400 × 0.625 ms`), connectable scannable undirected (lets the app read `lvd` status and `vbat_mv` while minimizing battery draw)
+  - Advertising pauses automatically once all `4` peripheral connection slots are occupied and resumes immediately when any connection drops (§5.5).
+- **Concurrent Connections:** Up to `4` simultaneous BLE centrals (`conn_count = 4`, `periph_role_count = 4`, `event_length = 6` / `7.5 ms` per link).
 - **ATT MTU:** Command frames are `23..=39` bytes, so a single-packet write requires `ATT_MTU >= 42`. Firmware advertises/accepts `ATT_MTU = 256` (iOS CoreBluetooth automatically negotiates `>= 185`).
 
 ---
@@ -162,6 +164,16 @@ Unauthenticated failures (steps 1–5) do **not** advance `last_counter` or rota
 
 - A PSK is `32` random bytes (`64` lowercase/uppercase hex characters), e.g. `openssl rand -hex 32`.
 - QR codes may encode either the raw 64-character hex string or `pacificakey://psk?v=1&key=<64-hex>`.
+
+### 5.5 Multi-Connection Semantics (Up to 4 Concurrent Centrals)
+
+All v1 UUIDs, opcodes, and binary frame layouts (`23..=39 B` `Command`, `16 B` `Status`, `12 B` `Challenge`) are unchanged when multiple centrals (e.g., 2 iPhones + 2 Apple Watches) connect simultaneously:
+
+- **Per-connection session table (`MAX_SESSIONS = 4`):** Each active BLE link occupies one slot (`0..4`) with its own rotating 8-byte `nonce`, monotonic `last_counter`, `last_status`, and `last_rssi`. Another central connecting, sending commands, failing authentication, or disconnecting never invalidates a peer's pending `nonce` or advances its `last_counter`. A frame signed against slot A's `nonce` is rejected on slot B with `ERR_BAD_MAC` (`0x03`).
+- **Per-connection GATT reads & notifications:** `Challenge` and `Status` enable read authorization (`rd_auth = 1`), so both `Read` (at offset `0`; non-zero Read Blob offsets return `Invalid Offset` or `Attribute Not Long`) and `Notify` return the requesting connection's own `Challenge` (`nonce` + `min_counter`) and `Status` (`last_status` + `last_rssi`) rather than a shared attribute-table snapshot. `Command` is write-only (`NoAccess` on read); `Status` and `Challenge` are read/notify-only (`NoAccess` on write).
+- **Slot release & reconnect:** Disconnecting a link invalidates that slot's `nonce`, clears its `last_rssi` (`127`) and `last_status` (`OK`), and frees the slot without disturbing other active links or an active drive session. The slot's `last_counter` remains monotonic across reconnects within a boot (advertised via `min_counter` on the fresh `Challenge`, matching `counter = max(local_next_counter, challenge.min_counter)` in §5.3).
+- **Shared hardware state & `Status` fan-out:** All 4 slots share the single mutually exclusive fob/relay sequencer, `11.8 V` LVD monitor, runtime config, and drive-session timer. A button command from one slot while another slot's sequence is `busy` returns `ERR_BUSY` (`0x07`) to the requester (still committing that slot's counter and rotating its nonce); `FOB_POWER(0)` from any slot immediately kills any active relay and cuts `FOB_EN` LOW. Whenever a command or timer/SAADC event changes shared state, firmware notifies `Status` to every subscribed connection (each receiving its own `last_status` and `last_rssi`); commands that leave shared state unchanged (such as rejected commands or an idle `PING`) notify only the requesting slot so a peer's `ERR_BUSY` or `ERR_BAD_MAC` never clobbers another device's in-flight command result.
+- **Periodic refresh:** While at least one connected central is subscribed to `Status`, firmware refreshes subscribed peers every `2 s` (reset after any broadcast fan-out); with `0` subscribers, the refresh timer is disabled so idle advertising stays at `1000 ms` (`4000 ms` in LVD).
 
 ---
 

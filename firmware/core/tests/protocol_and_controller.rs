@@ -3,13 +3,14 @@ use pacifica_core::adc::{
     VBAT_SAMPLE_INTERVAL_NORMAL_MS,
 };
 use pacifica_core::controller::{
-    Button, Controller, Outputs, ADV_INTERVAL_LVD_UNITS, ADV_INTERVAL_NORMAL_UNITS,
-    FOB_BOOT_DELAY_MS, POST_PULSE_HOLD_MS, PULSE_GAP_MS, PULSE_MS,
+    Button, Controller, Outputs, SessionSlot, ADV_INTERVAL_LVD_UNITS, ADV_INTERVAL_NORMAL_UNITS,
+    FOB_BOOT_DELAY_MS, MAX_SESSIONS, POST_PULSE_HOLD_MS, PULSE_GAP_MS, PULSE_MS,
 };
 use pacifica_core::protocol::{
     compute_mac_trunc, encode_command, verify_envelope, ChallengeFrame, Command, Opcode,
-    RuntimeConfig, StatusCode, StatusFlags, StatusFrame, DEFAULT_DRIVE_TIMEOUT_S, DEFAULT_LVD_MV,
-    MAX_COMMAND_LEN, NONCE_LEN, PSK_LEN, RSSI_UNAVAILABLE, SERVICE_UUID_LE,
+    RuntimeConfig, StatusCode, StatusFlags, StatusFrame, CHALLENGE_UUID_LE, COMMAND_UUID_LE,
+    DEFAULT_DRIVE_TIMEOUT_S, DEFAULT_LVD_MV, MAX_COMMAND_LEN, NONCE_LEN, PSK_LEN, RSSI_UNAVAILABLE,
+    SERVICE_UUID_LE, STATUS_UUID_LE,
 };
 use serde_json::Value;
 
@@ -44,6 +45,8 @@ fn sign(
     buf[..len].to_vec()
 }
 
+const SLOT0: SessionSlot = SessionSlot::ALL[0];
+
 struct Harness {
     ctrl: Controller,
     counter: u32,
@@ -53,7 +56,7 @@ struct Harness {
 impl Harness {
     fn new() -> Self {
         let mut ctrl = Controller::new(Some(TEST_PSK));
-        ctrl.on_connect(Some(nonce_from_seed(1)));
+        ctrl.on_connect(SLOT0, Some(nonce_from_seed(1)));
         Self {
             ctrl,
             counter: 1,
@@ -62,26 +65,39 @@ impl Harness {
     }
 
     fn send(&mut self, opcode: Opcode, payload: &[u8], now_ms: u64) -> StatusCode {
-        let nonce = self.ctrl.challenge().expect("active nonce").nonce;
+        let nonce = self.ctrl.challenge(SLOT0).expect("active nonce").nonce;
         let frame = sign(&TEST_PSK, &nonce, opcode as u8, self.counter, payload);
         self.counter += 1;
         let next = nonce_from_seed(self.nonce_seed);
         self.nonce_seed += 1;
-        let out = self.ctrl.handle_command(&frame, now_ms, || Some(next));
+        let out = self
+            .ctrl
+            .handle_command(SLOT0, &frame, now_ms, || Some(next));
         assert!(out.challenge_rotated);
-        assert_eq!(self.ctrl.challenge().unwrap().nonce, next);
-        assert_eq!(self.ctrl.challenge().unwrap().min_counter, self.counter);
+        assert_eq!(self.ctrl.challenge(SLOT0).unwrap().nonce, next);
+        assert_eq!(
+            self.ctrl.challenge(SLOT0).unwrap().min_counter,
+            self.counter
+        );
         out.status
     }
 }
 
 #[test]
-fn service_uuid_le_matches_canonical_uuid() {
+fn gatt_uuids_le_match_canonical_uuids() {
     let doc: Value = serde_json::from_str(TEST_VECTORS_JSON).unwrap();
-    let uuid_str = doc["uuids"]["service"].as_str().unwrap().replace('-', "");
-    let mut be = decode_hex(&uuid_str);
-    be.reverse();
-    assert_eq!(be.as_slice(), &SERVICE_UUID_LE);
+    let expected = [
+        ("service", &SERVICE_UUID_LE),
+        ("command", &COMMAND_UUID_LE),
+        ("status", &STATUS_UUID_LE),
+        ("challenge", &CHALLENGE_UUID_LE),
+    ];
+    for (key, actual_le) in expected {
+        let uuid_str = doc["uuids"][key].as_str().unwrap().replace('-', "");
+        let mut be = decode_hex(&uuid_str);
+        be.reverse();
+        assert_eq!(be.as_slice(), actual_le, "UUID mismatch for {key}");
+    }
 }
 
 #[test]
@@ -184,35 +200,35 @@ fn auth_rejects_malformed_tampered_wrong_nonce_replay_and_exhaustion() {
     // No nonce before connect -> fails closed.
     let f0 = sign(&TEST_PSK, &nonce_from_seed(1), Opcode::Ping as u8, 1, &[]);
     assert_eq!(
-        ctrl.handle_command(&f0, 0, || Some(nonce_from_seed(2)))
+        ctrl.handle_command(SLOT0, &f0, 0, || Some(nonce_from_seed(2)))
             .status,
         StatusCode::ErrInternal
     );
 
-    ctrl.on_connect(Some(nonce_from_seed(1)));
+    ctrl.on_connect(SLOT0, Some(nonce_from_seed(1)));
 
     // Short, long, and mismatched payload_len frames.
     assert_eq!(
-        ctrl.handle_command(&[0u8; 22], 0, || panic!("must not consume rng"))
+        ctrl.handle_command(SLOT0, &[0u8; 22], 0, || panic!("must not consume rng"))
             .status,
         StatusCode::ErrMalformed
     );
     assert_eq!(
-        ctrl.handle_command(&[0u8; 40], 0, || panic!("must not consume rng"))
+        ctrl.handle_command(SLOT0, &[0u8; 40], 0, || panic!("must not consume rng"))
             .status,
         StatusCode::ErrMalformed
     );
     let mut bad_len = f0.clone();
     bad_len[6] = 1;
     assert_eq!(
-        ctrl.handle_command(&bad_len, 0, || panic!("must not consume rng"))
+        ctrl.handle_command(SLOT0, &bad_len, 0, || panic!("must not consume rng"))
             .status,
         StatusCode::ErrMalformed
     );
     let mut bad_len_17 = vec![1u8; 39];
     bad_len_17[6] = 17;
     assert_eq!(
-        ctrl.handle_command(&bad_len_17, 0, || panic!("must not consume rng"))
+        ctrl.handle_command(SLOT0, &bad_len_17, 0, || panic!("must not consume rng"))
             .status,
         StatusCode::ErrMalformed
     );
@@ -221,7 +237,7 @@ fn auth_rejects_malformed_tampered_wrong_nonce_replay_and_exhaustion() {
     let mut bad_ver = f0.clone();
     bad_ver[0] = 2;
     assert_eq!(
-        ctrl.handle_command(&bad_ver, 0, || panic!("must not consume rng"))
+        ctrl.handle_command(SLOT0, &bad_ver, 0, || panic!("must not consume rng"))
             .status,
         StatusCode::ErrBadVersion
     );
@@ -229,22 +245,22 @@ fn auth_rejects_malformed_tampered_wrong_nonce_replay_and_exhaustion() {
     // Flipping any single bit in the MAC or opcode fails without rotating nonce.
     let mut tampered = f0.clone();
     tampered[22] ^= 0x01;
-    let res = ctrl.handle_command(&tampered, 0, || panic!("must not consume rng"));
+    let res = ctrl.handle_command(SLOT0, &tampered, 0, || panic!("must not consume rng"));
     assert_eq!(res.status, StatusCode::ErrBadMac);
     assert!(!res.challenge_rotated);
-    assert_eq!(ctrl.challenge().unwrap().nonce, nonce_from_seed(1));
-    assert_eq!(ctrl.last_counter(), 0);
+    assert_eq!(ctrl.challenge(SLOT0).unwrap().nonce, nonce_from_seed(1));
+    assert_eq!(ctrl.last_counter(SLOT0), 0);
 
     // Wrong nonce and wrong PSK.
     let wrong_nonce = sign(&TEST_PSK, &nonce_from_seed(99), Opcode::Ping as u8, 1, &[]);
     assert_eq!(
-        ctrl.handle_command(&wrong_nonce, 0, || panic!("must not consume rng"))
+        ctrl.handle_command(SLOT0, &wrong_nonce, 0, || panic!("must not consume rng"))
             .status,
         StatusCode::ErrBadMac
     );
     let wrong_psk = sign(&[0xAA; 32], &nonce_from_seed(1), Opcode::Ping as u8, 1, &[]);
     assert_eq!(
-        ctrl.handle_command(&wrong_psk, 0, || panic!("must not consume rng"))
+        ctrl.handle_command(SLOT0, &wrong_psk, 0, || panic!("must not consume rng"))
             .status,
         StatusCode::ErrBadMac
     );
@@ -252,22 +268,22 @@ fn auth_rejects_malformed_tampered_wrong_nonce_replay_and_exhaustion() {
     // Counter 0 is <= initial last_counter (0).
     let zero_ctr = sign(&TEST_PSK, &nonce_from_seed(1), Opcode::Ping as u8, 0, &[]);
     assert_eq!(
-        ctrl.handle_command(&zero_ctr, 0, || panic!("must not consume rng"))
+        ctrl.handle_command(SLOT0, &zero_ctr, 0, || panic!("must not consume rng"))
             .status,
         StatusCode::ErrReplay
     );
 
     // Accept counter = 10 -> rotates nonce to seed 2.
     let f10 = sign(&TEST_PSK, &nonce_from_seed(1), Opcode::Ping as u8, 10, &[]);
-    let ok = ctrl.handle_command(&f10, 0, || Some(nonce_from_seed(2)));
+    let ok = ctrl.handle_command(SLOT0, &f10, 0, || Some(nonce_from_seed(2)));
     assert_eq!(ok.status, StatusCode::Ok);
     assert!(ok.challenge_rotated);
-    assert_eq!(ctrl.challenge().unwrap().nonce, nonce_from_seed(2));
-    assert_eq!(ctrl.challenge().unwrap().min_counter, 11);
+    assert_eq!(ctrl.challenge(SLOT0).unwrap().nonce, nonce_from_seed(2));
+    assert_eq!(ctrl.challenge(SLOT0).unwrap().min_counter, 11);
 
     // Exact replay of f10 fails MAC (nonce rotated).
     assert_eq!(
-        ctrl.handle_command(&f10, 0, || panic!("must not consume rng"))
+        ctrl.handle_command(SLOT0, &f10, 0, || panic!("must not consume rng"))
             .status,
         StatusCode::ErrBadMac
     );
@@ -282,18 +298,18 @@ fn auth_rejects_malformed_tampered_wrong_nonce_replay_and_exhaustion() {
             &[],
         );
         assert_eq!(
-            ctrl.handle_command(&fs, 0, || panic!("must not consume rng"))
+            ctrl.handle_command(SLOT0, &fs, 0, || panic!("must not consume rng"))
                 .status,
             StatusCode::ErrReplay
         );
     }
 
     // Reconnect rotates nonce; disconnect invalidates it.
-    ctrl.on_disconnect();
-    assert!(ctrl.challenge().is_none());
-    ctrl.on_connect(Some(nonce_from_seed(3)));
-    assert_eq!(ctrl.challenge().unwrap().nonce, nonce_from_seed(3));
-    assert_eq!(ctrl.challenge().unwrap().min_counter, 11);
+    ctrl.on_disconnect(SLOT0);
+    assert!(ctrl.challenge(SLOT0).is_none());
+    ctrl.on_connect(SLOT0, Some(nonce_from_seed(3)));
+    assert_eq!(ctrl.challenge(SLOT0).unwrap().nonce, nonce_from_seed(3));
+    assert_eq!(ctrl.challenge(SLOT0).unwrap().min_counter, 11);
 
     // TRNG failure after auth invalidates nonce, advances counter, and fails closed.
     let f11 = sign(
@@ -303,14 +319,14 @@ fn auth_rejects_malformed_tampered_wrong_nonce_replay_and_exhaustion() {
         11,
         &[],
     );
-    let fail = ctrl.handle_command(&f11, 0, || None);
+    let fail = ctrl.handle_command(SLOT0, &f11, 0, || None);
     assert_eq!(fail.status, StatusCode::ErrInternal);
     assert_eq!(ctrl.outputs(), Outputs::SAFE_OFF);
-    assert_eq!(ctrl.last_counter(), 11);
-    assert!(ctrl.challenge().is_none());
+    assert_eq!(ctrl.last_counter(SLOT0), 11);
+    assert!(ctrl.challenge(SLOT0).is_none());
 
     // Counter exhaustion at u32::MAX.
-    ctrl.on_connect(Some(nonce_from_seed(4)));
+    ctrl.on_connect(SLOT0, Some(nonce_from_seed(4)));
     let fmax = sign(
         &TEST_PSK,
         &nonce_from_seed(4),
@@ -319,7 +335,7 @@ fn auth_rejects_malformed_tampered_wrong_nonce_replay_and_exhaustion() {
         &[],
     );
     assert_eq!(
-        ctrl.handle_command(&fmax, 0, || Some(nonce_from_seed(5)))
+        ctrl.handle_command(SLOT0, &fmax, 0, || Some(nonce_from_seed(5)))
             .status,
         StatusCode::Ok
     );
@@ -331,7 +347,7 @@ fn auth_rejects_malformed_tampered_wrong_nonce_replay_and_exhaustion() {
         &[],
     );
     assert_eq!(
-        ctrl.handle_command(&fmax2, 0, || panic!("must not consume rng"))
+        ctrl.handle_command(SLOT0, &fmax2, 0, || panic!("must not consume rng"))
             .status,
         StatusCode::ErrReplay
     );
@@ -341,7 +357,7 @@ fn auth_rejects_malformed_tampered_wrong_nonce_replay_and_exhaustion() {
 fn unprovisioned_controller_fails_closed() {
     let mut ctrl = Controller::new(None);
     assert!(!ctrl.is_provisioned());
-    ctrl.on_connect(Some(nonce_from_seed(1)));
+    ctrl.on_connect(SLOT0, Some(nonce_from_seed(1)));
     let frame = sign(
         &[0u8; 32],
         &nonce_from_seed(1),
@@ -349,7 +365,7 @@ fn unprovisioned_controller_fails_closed() {
         1,
         &[],
     );
-    let res = ctrl.handle_command(&frame, 0, || panic!("must not consume rng"));
+    let res = ctrl.handle_command(SLOT0, &frame, 0, || panic!("must not consume rng"));
     assert_eq!(res.status, StatusCode::ErrUnprovisioned);
     assert_eq!(ctrl.outputs(), Outputs::SAFE_OFF);
 }
@@ -649,12 +665,12 @@ fn set_config_and_invalid_payload_validation() {
         StatusCode::ErrInvalidPayload
     );
     // Unknown opcode still rotates nonce and returns ErrUnknownOpcode.
-    let nonce = h.ctrl.challenge().unwrap().nonce;
+    let nonce = h.ctrl.challenge(SLOT0).unwrap().nonce;
     let frame = sign(&TEST_PSK, &nonce, 0x7F, h.counter, &[0u8; 16]);
     h.counter += 1;
     let out = h
         .ctrl
-        .handle_command(&frame, 0, || Some(nonce_from_seed(999)));
+        .handle_command(SLOT0, &frame, 0, || Some(nonce_from_seed(999)));
     assert_eq!(out.status, StatusCode::ErrUnknownOpcode);
     assert!(out.challenge_rotated);
 
@@ -708,4 +724,351 @@ fn saadc_divider_math_and_median5() {
 
     // Spike-immune burst conversion.
     assert_eq!(samples_to_vbat_mv([0, 1626, 4095, 1627, 1625], 0), 12_597);
+}
+
+#[test]
+fn multi_session_four_concurrent_independent_nonces_and_counters() {
+    assert_eq!(MAX_SESSIONS, 4);
+    for i in 0..MAX_SESSIONS {
+        assert_eq!(SessionSlot::new(i).unwrap().index(), i);
+    }
+    assert_eq!(SessionSlot::new(MAX_SESSIONS), None);
+    assert_eq!(SessionSlot::new(usize::MAX), None);
+
+    let mut ctrl = Controller::new(Some(TEST_PSK));
+    assert_eq!(ctrl.active_sessions(), 0);
+
+    for (i, &expected) in SessionSlot::ALL.iter().enumerate() {
+        let slot = ctrl.allocate_slot().expect("free slot");
+        assert_eq!(slot, expected);
+        ctrl.on_connect(slot, Some(nonce_from_seed(100 + i as u64)));
+        assert!(ctrl.is_connected(slot));
+    }
+    assert_eq!(ctrl.active_sessions(), MAX_SESSIONS);
+    assert_eq!(ctrl.allocate_slot(), None);
+
+    // Advance each slot to a completely different counter (slot 0 jumps to 500
+    // while slot 1 still succeeds with counter 1).
+    let counters = [500u32, 1, 42, 10_000];
+    for (i, &slot) in SessionSlot::ALL.iter().enumerate() {
+        let nonce = ctrl.challenge(slot).unwrap().nonce;
+        assert_eq!(nonce, nonce_from_seed(100 + i as u64));
+        let frame = sign(&TEST_PSK, &nonce, Opcode::Ping as u8, counters[i], &[]);
+        let next = nonce_from_seed(200 + i as u64);
+        let out = ctrl.handle_command(slot, &frame, 10, || Some(next));
+        assert_eq!(out.status, StatusCode::Ok);
+        assert!(out.challenge_rotated);
+        // Idle PING does not change shared hardware state.
+        assert!(!out.shared_status_changed);
+    }
+
+    // Verify each slot kept its own rotated nonce, min_counter, and replay floor.
+    for (i, &slot) in SessionSlot::ALL.iter().enumerate() {
+        let ch = ctrl.challenge(slot).unwrap();
+        assert_eq!(ch.nonce, nonce_from_seed(200 + i as u64));
+        assert_eq!(ch.min_counter, counters[i] + 1);
+        assert_eq!(ctrl.last_counter(slot), counters[i]);
+
+        let stale = sign(&TEST_PSK, &ch.nonce, Opcode::Ping as u8, counters[i], &[]);
+        let res = ctrl.handle_command(slot, &stale, 20, || panic!("must not consume rng"));
+        assert_eq!(res.status, StatusCode::ErrReplay);
+        assert!(!res.challenge_rotated);
+        assert_eq!(ctrl.challenge(slot).unwrap().nonce, ch.nonce);
+    }
+}
+
+#[test]
+fn multi_session_no_cross_phone_nonce_stomping_and_cross_slot_mac_rejected() {
+    let [phone_a, phone_b, watch_a, _] = SessionSlot::ALL;
+    let mut ctrl = Controller::new(Some(TEST_PSK));
+
+    // Phone A connects and signs a command before Phone B joins.
+    ctrl.on_connect(phone_a, Some(nonce_from_seed(0xA1)));
+    let ch_a = ctrl.challenge(phone_a).unwrap();
+    let pending_a = sign(
+        &TEST_PSK,
+        &ch_a.nonce,
+        Opcode::Unlock as u8,
+        ch_a.min_counter,
+        &[],
+    );
+
+    // Phone B connects, sends a command with a high counter, and Watch A connects
+    // and disconnects; none of this may invalidate Phone A's pending challenge.
+    ctrl.on_connect(phone_b, Some(nonce_from_seed(0xB1)));
+    let ch_b = ctrl.challenge(phone_b).unwrap();
+    let ping_b = sign(&TEST_PSK, &ch_b.nonce, Opcode::Ping as u8, 999, &[]);
+    let out_b = ctrl.handle_command(phone_b, &ping_b, 50, || Some(nonce_from_seed(0xB2)));
+    assert_eq!(out_b.status, StatusCode::Ok);
+
+    ctrl.on_connect(watch_a, Some(nonce_from_seed(0xC1)));
+    ctrl.on_disconnect(watch_a);
+
+    assert_eq!(ctrl.challenge(phone_a), Some(ch_a));
+
+    // Submitting Phone A's valid signed frame on Phone B's slot is rejected with
+    // ErrBadMac without rotating either nonce or tainting Phone A's last_status.
+    let cross = ctrl.handle_command(phone_b, &pending_a, 60, || panic!("must not consume rng"));
+    assert_eq!(cross.status, StatusCode::ErrBadMac);
+    assert!(!cross.challenge_rotated);
+    assert!(!cross.shared_status_changed);
+    assert_eq!(ctrl.outputs(), Outputs::SAFE_OFF);
+    assert_eq!(
+        ctrl.challenge(phone_b).unwrap().nonce,
+        nonce_from_seed(0xB2)
+    );
+    assert_eq!(ctrl.last_counter(phone_b), 999);
+    assert_eq!(ctrl.last_status(phone_b), StatusCode::ErrBadMac);
+    assert_eq!(ctrl.last_status(phone_a), StatusCode::Ok);
+    assert_eq!(ctrl.challenge(phone_a), Some(ch_a));
+
+    // Phone A's originally signed frame still succeeds on Phone A's slot.
+    let out_a = ctrl.handle_command(phone_a, &pending_a, 70, || Some(nonce_from_seed(0xA2)));
+    assert_eq!(out_a.status, StatusCode::Ok);
+    assert!(out_a.challenge_rotated);
+    assert!(out_a.shared_status_changed);
+    assert!(ctrl.is_drive_active());
+    assert_eq!(
+        ctrl.challenge(phone_a).unwrap().nonce,
+        nonce_from_seed(0xA2)
+    );
+    assert_eq!(ctrl.challenge(phone_a).unwrap().min_counter, 2);
+    assert_eq!(
+        ctrl.challenge(phone_b).unwrap().nonce,
+        nonce_from_seed(0xB2)
+    );
+}
+
+#[test]
+fn multi_session_slot_release_reconnect_and_rssi_isolation() {
+    let [s0, s1, s2, s3] = SessionSlot::ALL;
+    let mut ctrl = Controller::new(Some(TEST_PSK));
+
+    // RSSI updates on an inactive slot are ignored.
+    ctrl.set_rssi(s0, Some(-40));
+    assert_eq!(ctrl.strongest_rssi(), RSSI_UNAVAILABLE);
+
+    for (i, &slot) in SessionSlot::ALL.iter().enumerate() {
+        ctrl.on_connect(slot, Some(nonce_from_seed(10 + i as u64)));
+    }
+    ctrl.set_rssi(s0, Some(-75));
+    ctrl.set_rssi(s1, Some(-52));
+    ctrl.set_rssi(s2, None); // 127 sentinel must not beat -52
+    ctrl.set_rssi(s3, Some(-88));
+    assert_eq!(ctrl.strongest_rssi(), -52);
+    assert_eq!(ctrl.status_frame(0).last_rssi, -52);
+    assert_eq!(ctrl.status_frame_for(s0, 0).last_rssi, -75);
+    assert_eq!(ctrl.status_frame_for(s1, 0).last_rssi, -52);
+    assert_eq!(ctrl.status_frame_for(s2, 0).last_rssi, RSSI_UNAVAILABLE);
+    assert_eq!(ctrl.status_frame_for(s3, 0).last_rssi, -88);
+
+    // Slot 1 starts a drive session and advances its counter to 7, then fails a
+    // malformed command so its per-slot last_status is non-OK.
+    let unlock_s1 = sign(
+        &TEST_PSK,
+        &nonce_from_seed(11),
+        Opcode::Unlock as u8,
+        7,
+        &[],
+    );
+    assert_eq!(
+        ctrl.handle_command(s1, &unlock_s1, 100, || Some(nonce_from_seed(21)))
+            .status,
+        StatusCode::Ok
+    );
+    let stale_s1 = sign(&TEST_PSK, &nonce_from_seed(21), Opcode::Ping as u8, 8, &[]);
+    assert_eq!(
+        ctrl.handle_command(s1, &[0u8; 5], 110, || panic!("must not consume rng"))
+            .status,
+        StatusCode::ErrMalformed
+    );
+    assert_eq!(ctrl.last_status(s1), StatusCode::ErrMalformed);
+    assert_eq!(ctrl.last_status(s0), StatusCode::Ok);
+
+    // Disconnecting slot 1 preserves the drive session and all other slots.
+    ctrl.on_disconnect(s1);
+    assert!(!ctrl.is_connected(s1));
+    assert_eq!(ctrl.active_sessions(), 3);
+    assert_eq!(ctrl.allocate_slot(), Some(s1));
+    assert!(ctrl.challenge(s1).is_none());
+    assert!(ctrl.is_drive_active());
+    assert!(ctrl.outputs().fob_pwr);
+    assert_eq!(ctrl.strongest_rssi(), -75);
+    assert_eq!(ctrl.challenge(s0).unwrap().nonce, nonce_from_seed(10));
+    assert_eq!(ctrl.challenge(s2).unwrap().nonce, nonce_from_seed(12));
+    assert_eq!(ctrl.challenge(s3).unwrap().nonce, nonce_from_seed(13));
+    assert_eq!(
+        ctrl.handle_command(s1, &stale_s1, 120, || panic!("must not consume rng"))
+            .status,
+        StatusCode::ErrInternal
+    );
+
+    // Reconnecting slot 1 issues a fresh nonce, resets last_status/RSSI, keeps
+    // min_counter monotonic (8), and rejects the pre-disconnect signed frame.
+    ctrl.on_connect(s1, Some(nonce_from_seed(31)));
+    assert_eq!(ctrl.active_sessions(), MAX_SESSIONS);
+    assert_eq!(ctrl.allocate_slot(), None);
+    let ch1 = ctrl.challenge(s1).unwrap();
+    assert_eq!(ch1.nonce, nonce_from_seed(31));
+    assert_eq!(ch1.min_counter, 8);
+    assert_eq!(
+        ctrl.status_frame_for(s1, 130).last_status,
+        StatusCode::Ok as u8
+    );
+    assert_eq!(ctrl.status_frame_for(s1, 130).last_rssi, RSSI_UNAVAILABLE);
+    assert_eq!(
+        ctrl.handle_command(s1, &stale_s1, 130, || panic!("must not consume rng"))
+            .status,
+        StatusCode::ErrBadMac
+    );
+    let fresh_s1 = sign(&TEST_PSK, &ch1.nonce, Opcode::Ping as u8, 8, &[]);
+    let ping_out = ctrl.handle_command(s1, &fresh_s1, 5_000, || Some(nonce_from_seed(32)));
+    assert_eq!(ping_out.status, StatusCode::Ok);
+    assert!(ping_out.shared_status_changed); // drive deadline refreshed + pulse finished
+
+    // Disconnecting all remaining slots restores RSSI_UNAVAILABLE.
+    for slot in SessionSlot::ALL {
+        ctrl.on_disconnect(slot);
+    }
+    assert_eq!(ctrl.active_sessions(), 0);
+    assert_eq!(ctrl.strongest_rssi(), RSSI_UNAVAILABLE);
+}
+
+#[test]
+fn multi_session_shared_relay_mutual_exclusion_and_status_isolation() {
+    let [phone_a, phone_b, watch_a, _] = SessionSlot::ALL;
+    let mut ctrl = Controller::new(Some(TEST_PSK));
+    ctrl.on_connect(phone_a, Some(nonce_from_seed(1)));
+    ctrl.on_connect(phone_b, Some(nonce_from_seed(2)));
+    ctrl.on_connect(watch_a, Some(nonce_from_seed(3)));
+
+    // Phone A starts a Liftgate double-pulse.
+    let lift_a = sign(
+        &TEST_PSK,
+        &nonce_from_seed(1),
+        Opcode::Liftgate as u8,
+        1,
+        &[],
+    );
+    let out_a = ctrl.handle_command(phone_a, &lift_a, 0, || Some(nonce_from_seed(11)));
+    assert_eq!(out_a.status, StatusCode::Ok);
+    assert!(out_a.shared_status_changed);
+
+    // Advance into pulse 1 (t = 250 ms).
+    assert!(ctrl.tick(250));
+    assert_eq!(ctrl.outputs().active_button, Some(Button::Liftgate));
+
+    // Phone B attempts LOCK mid-pulse -> ErrBusy, Phone B's nonce rotates and
+    // counter commits, shared state unchanged, Phone A's pulse & status intact.
+    let lock_b = sign(&TEST_PSK, &nonce_from_seed(2), Opcode::Lock as u8, 1, &[]);
+    let out_b = ctrl.handle_command(phone_b, &lock_b, 260, || Some(nonce_from_seed(12)));
+    assert_eq!(out_b.status, StatusCode::ErrBusy);
+    assert!(out_b.challenge_rotated);
+    assert!(!out_b.outputs_changed);
+    assert!(!out_b.shared_status_changed);
+    assert_eq!(ctrl.outputs().active_button, Some(Button::Liftgate));
+    assert_eq!(ctrl.challenge(phone_b).unwrap().nonce, nonce_from_seed(12));
+    assert_eq!(ctrl.challenge(phone_b).unwrap().min_counter, 2);
+    assert_eq!(
+        ctrl.status_frame_for(phone_a, 260).last_status,
+        StatusCode::Ok as u8
+    );
+    assert_eq!(
+        ctrl.status_frame_for(phone_b, 260).last_status,
+        StatusCode::ErrBusy as u8
+    );
+    assert_eq!(
+        ctrl.status_frame_for(watch_a, 260).last_status,
+        StatusCode::Ok as u8
+    );
+    assert!(ctrl.status_frame_for(watch_a, 260).flags.busy);
+
+    // Replaying Phone B's rejected LOCK after the pulse finishes still fails
+    // (and reports shared_status_changed because tick() completed the pulse).
+    let replay_b = ctrl.handle_command(phone_b, &lock_b, 3_000, || panic!("must not consume rng"));
+    assert_eq!(replay_b.status, StatusCode::ErrBadMac);
+    assert!(replay_b.shared_status_changed);
+    assert_eq!(ctrl.outputs(), Outputs::SAFE_OFF);
+    assert_eq!(ctrl.last_status(phone_a), StatusCode::Ok);
+}
+
+#[test]
+fn multi_session_emergency_fob_power_off_from_any_slot_and_fault_isolation() {
+    for &killer in &SessionSlot::ALL {
+        let starter = SessionSlot::ALL[(killer.index() + 1) % MAX_SESSIONS];
+        let mut ctrl = Controller::new(Some(TEST_PSK));
+        for (i, &slot) in SessionSlot::ALL.iter().enumerate() {
+            ctrl.on_connect(slot, Some(nonce_from_seed(50 + i as u64)));
+        }
+
+        let start_nonce = ctrl.challenge(starter).unwrap().nonce;
+        let unlock = sign(&TEST_PSK, &start_nonce, Opcode::Unlock as u8, 1, &[]);
+        assert_eq!(
+            ctrl.handle_command(starter, &unlock, 0, || Some(nonce_from_seed(60)))
+                .status,
+            StatusCode::Ok
+        );
+        ctrl.tick(FOB_BOOT_DELAY_MS + 10);
+        assert_eq!(ctrl.outputs().active_button, Some(Button::Unlock));
+        assert!(ctrl.is_drive_active());
+
+        let kill_nonce = ctrl.challenge(killer).unwrap().nonce;
+        let kill = sign(&TEST_PSK, &kill_nonce, Opcode::FobPower as u8, 1, &[0]);
+        let out = ctrl.handle_command(killer, &kill, FOB_BOOT_DELAY_MS + 20, || {
+            Some(nonce_from_seed(70))
+        });
+        assert_eq!(out.status, StatusCode::Ok);
+        assert!(out.outputs_changed);
+        assert!(out.shared_status_changed);
+        assert_eq!(ctrl.outputs(), Outputs::SAFE_OFF);
+        assert!(!ctrl.is_busy());
+        assert!(!ctrl.is_drive_active());
+
+        for &slot in &SessionSlot::ALL {
+            let st = ctrl.status_frame_for(slot, FOB_BOOT_DELAY_MS + 20);
+            assert_eq!(st.flags.to_u8(), 0);
+            assert_eq!(st.fob_rem_s, 0);
+        }
+    }
+
+    // TRNG failure on slot 1 invalidates only slot 1; slot 0 remains usable.
+    let [s0, s1, _, _] = SessionSlot::ALL;
+    let mut ctrl = Controller::new(Some(TEST_PSK));
+    ctrl.on_connect(s0, Some(nonce_from_seed(1)));
+    ctrl.on_connect(s1, Some(nonce_from_seed(2)));
+    let f1 = sign(&TEST_PSK, &nonce_from_seed(2), Opcode::Unlock as u8, 1, &[]);
+    let fail = ctrl.handle_command(s1, &f1, 0, || None);
+    assert_eq!(fail.status, StatusCode::ErrInternal);
+    assert!(ctrl.challenge(s1).is_none());
+    assert_eq!(ctrl.challenge(s0).unwrap().nonce, nonce_from_seed(1));
+
+    let f0 = sign(&TEST_PSK, &nonce_from_seed(1), Opcode::Unlock as u8, 1, &[]);
+    assert_eq!(
+        ctrl.handle_command(s0, &f0, 10, || Some(nonce_from_seed(3)))
+            .status,
+        StatusCode::Ok
+    );
+
+    // Shared LVD lockout kills the fob and blocks every active slot.
+    ctrl.on_connect(s1, Some(nonce_from_seed(4)));
+    ctrl.record_vbat_mv(11_700, 20);
+    ctrl.record_vbat_mv(11_700, 30);
+    assert!(ctrl.record_vbat_mv(11_700, 40).lvd_changed);
+    assert_eq!(ctrl.outputs(), Outputs::SAFE_OFF);
+    for (slot, next_seed) in [(s0, 5u64), (s1, 6u64)] {
+        let ch = ctrl.challenge(slot).unwrap();
+        let u = sign(
+            &TEST_PSK,
+            &ch.nonce,
+            Opcode::Unlock as u8,
+            ch.min_counter,
+            &[],
+        );
+        assert_eq!(
+            ctrl.handle_command(slot, &u, 50, || Some(nonce_from_seed(next_seed)))
+                .status,
+            StatusCode::ErrLvdLockout
+        );
+        assert!(ctrl.status_frame_for(slot, 50).flags.lvd);
+    }
 }

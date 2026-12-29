@@ -28,7 +28,8 @@ pub const UF2_DATA_END: usize = 508;
 /// Matches `nrf52840_s140_v7.ld`: `ORIGIN = 0x27000, LENGTH = 0xED000 - 0x27000`.
 pub const APP_FLASH_START: u32 = 0x0002_7000;
 pub const APP_FLASH_END: u32 = 0x000E_D000;
-pub const APP_RAM_START: u32 = 0x2000_8000;
+pub const SRAM_START: u32 = 0x2000_0000;
+pub const APP_RAM_START: u32 = 0x2001_0000;
 pub const APP_RAM_END: u32 = 0x2004_0000;
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
@@ -111,8 +112,21 @@ pub fn extract_flash_image(elf: &[u8]) -> Result<Vec<u8>, String> {
             continue;
         }
         let p_offset = read_u32(elf, base + 4)? as usize;
+        let p_vaddr = read_u32(elf, base + 8)?;
         let p_paddr = read_u32(elf, base + 12)?;
         let p_filesz = read_u32(elf, base + 16)?;
+        let p_memsz = read_u32(elf, base + 20)?;
+        if p_memsz > 0 {
+            let v_end = p_vaddr
+                .checked_add(p_memsz)
+                .ok_or("PT_LOAD virtual address overflow")?;
+            if p_vaddr < APP_RAM_START && v_end > SRAM_START {
+                return Err(format!(
+                    "PT_LOAD segment vaddr [{p_vaddr:#010x}, {v_end:#010x}) overlaps reserved \
+                     S140 v7.3.0 RAM [{SRAM_START:#010x}, {APP_RAM_START:#010x})"
+                ));
+            }
+        }
         if p_filesz == 0 {
             continue;
         }
@@ -351,8 +365,8 @@ mod tests {
         // .data has vaddr in RAM, paddr in flash at 0x27100.
         let elf = make_elf(&[
             (0x0002_7000, 0x0002_7000, &text),
-            (0x2000_8000, 0x0002_7100, &data),
-            (0x2000_8004, 0x2000_8004, &[]), // .bss (p_filesz = 0) ignored
+            (0x2001_0000, 0x0002_7100, &data),
+            (0x2001_0004, 0x2001_0004, &[]), // .bss (p_filesz = 0) ignored
         ]);
 
         let (uf2, report) = elf_to_uf2(&elf).unwrap();
@@ -384,6 +398,13 @@ mod tests {
             (0x000E_CFF0, 0x000E_CFF0, &[1u8; 32]),
         ]);
         assert!(elf_to_uf2(&bl_elf).is_err());
+
+        // .data placed inside the 64 KiB SoftDevice RAM reservation is rejected.
+        let sd_ram_elf = make_elf(&[
+            (0x0002_7000, 0x0002_7000, &text),
+            (0x2000_8000, 0x0002_7100, &[1u8; 4]),
+        ]);
+        assert!(elf_to_uf2(&sd_ram_elf).is_err());
     }
 
     #[test]

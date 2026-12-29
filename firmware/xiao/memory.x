@@ -12,9 +12,17 @@ MEMORY
   FLASH : ORIGIN = 0x00027000, LENGTH = 0x000ED000 - 0x00027000
 
   /*
-   * Reserve 32 KiB (0x20000000..0x20008000) for SoftDevice S140 v7.3.0
-   * (1 peripheral link, ATT_MTU = 256, HVN queue = 6, 4 VS UUID slots),
-   * leaving 224 KiB for the application.
+   * Reserve 64 KiB (0x20000000..0x20010000) for SoftDevice S140 v7.3.0
+   * (4 concurrent peripheral links, event_length = 6, ATT_MTU = 256,
+   * HVN queue = 6, 4 VS UUID slots, default 1408 B attr table), leaving
+   * 192 KiB for the application.
+   *
+   * Sizing note: upstream nrf-softdevice's 6-link S140 v7.3.0 example
+   * (event_length = 24, ATT_MTU = 256, hvn_tx_queue_size = 1) requires
+   * 31,496 B (0x20007B08); raising hvn_tx_queue_size to 6 across 4 links
+   * adds ~10 KiB of TX buffer headroom (pushing past 32 KiB / 0x20008000),
+   * while remaining well below both this 64 KiB reservation and S140's
+   * 64 KiB dynamic-RAM limit (ble.h).
    */
-  RAM : ORIGIN = 0x20008000, LENGTH = 0x20040000 - 0x20008000
+  RAM : ORIGIN = 0x20010000, LENGTH = 0x20040000 - 0x20010000
 }
