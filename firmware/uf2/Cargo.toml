@@ -1,0 +1,11 @@
+[package]
+name = "pacifica-uf2"
+description = "Strict ELF32-to-UF2 converter and verifier for Seeed XIAO nRF52840 (Adafruit bootloader, S140 v7.3.0)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sha2 = "0.10"

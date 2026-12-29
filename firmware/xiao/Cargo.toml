@@ -1,0 +1,36 @@
+[package]
+name = "pacifica-xiao"
+description = "Seeed XIAO nRF52840 BLE key firmware (stock Adafruit bootloader, SoftDevice S140 v7.3.0)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Allows compiling without PACIFICA_PSK_HEX / PACIFICA_PSK_FILE (e.g. public CI
+# builds). The resulting binary contains NO key and fails closed on every BLE
+# command with ERR_UNPROVISIONED (0x09), keeping FOB_EN strictly LOW.
+allow-unprovisioned = []
+
+[dependencies]
+pacifica-core = { path = "../core" }
+
+cortex-m = "0.7.7"
+cortex-m-rt = "0.7.3"
+embassy-executor = { version = "0.7.0", features = ["arch-cortex-m", "executor-thread"] }
+embassy-futures = "0.1.2"
+embassy-nrf = { version = "0.3.0", features = ["nrf52840", "gpiote", "time-driver-rtc1"] }
+embassy-sync = "0.6.0"
+embassy-time = "0.4.0"
+heapless = "0.9"
+nrf-softdevice = { git = "https://github.com/embassy-rs/nrf-softdevice", rev = "b0ac850c0a5a05b8a5aef4f752b48115755b8542", features = [
+    "nrf52840",
+    "s140",
+    "ble-peripheral",
+    "ble-gatt-server",
+    "ble-rssi",
+    "critical-section-impl",
+    "evt-max-size-512",
+] }

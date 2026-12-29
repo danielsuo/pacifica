@@ -1,0 +1,454 @@
+name: iOS Build, Test & TestFlight
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      marketing_version:
+        description: 'Optional CFBundleShortVersionString override (e.g. 0.2.0)'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-test:
+    name: Build & Test (iOS Simulator)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select newest stable Xcode 26+ (iOS 26 SDK)
+        run: |
+          set -euo pipefail
+          SELECTED=""
+          for app in $(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V -r); do
+            resolved="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$app")"
+            case "$resolved" in
+              *beta*|*Beta*|*Release_Candidate*|*RC*) continue ;;
+            esac
+            base="$(basename "$app")"
+            ver="${base#Xcode_}"
+            ver="${ver%.app}"
+            major="${ver%%.*}"
+            if [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 26 )); then
+              SELECTED="$resolved"
+              break
+            fi
+          done
+          if [[ -n "$SELECTED" ]]; then
+            sudo xcode-select -s "${SELECTED}/Contents/Developer"
+            echo "DEVELOPER_DIR=${SELECTED}/Contents/Developer" >> "${GITHUB_ENV}"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Validate plists, assets & protocol vectors
+        run: |
+          set -euo pipefail
+          test -s protocol/test_vectors.json
+          plutil -lint \
+            ios/PacificaKey/Info.plist \
+            ios/PacificaKey/PrivacyInfo.xcprivacy \
+            ios/ExportOptions.plist
+          ICON="ios/PacificaKey/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
+          sips -g pixelWidth -g pixelHeight -g hasAlpha "$ICON"
+          sips -g pixelWidth "$ICON" | grep -q "pixelWidth: 1024"
+          sips -g pixelHeight "$ICON" | grep -q "pixelHeight: 1024"
+          sips -g hasAlpha "$ICON" | grep -q "hasAlpha: no"
+
+      - name: Install XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        run: |
+          set -euo pipefail
+          xcodegen generate --spec ios/project.yml
+          plutil -lint ios/PacificaKey.xcodeproj/project.pbxproj
+
+      - name: Run unit tests on iPhone 16 Simulator
+        run: |
+          set -euo pipefail
+          SIM_OS="$(python3 - <<'PY'
+          import json, re, subprocess, sys
+          raw = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"])
+          data = json.loads(raw)
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              m = re.search(r"SimRuntime\.iOS-(\d+(?:-\d+)*)$", runtime)
+              if not m:
+                  continue
+              ver_tuple = tuple(int(p) for p in m.group(1).split("-"))
+              ver_str = ".".join(str(p) for p in ver_tuple)
+              for dev in devices:
+                  if dev.get("isAvailable") and dev.get("name") == "iPhone 16":
+                      candidates.append((ver_tuple, ver_str))
+          if candidates:
+              candidates.sort(reverse=True)
+              print(candidates[0][1])
+          PY
+          )"
+          if [[ -n "${SIM_OS}" ]]; then
+            DEST="platform=iOS Simulator,name=iPhone 16,OS=${SIM_OS}"
+          else
+            DEST="platform=iOS Simulator,name=iPhone 16"
+          fi
+          echo "Using destination: ${DEST}"
+          xcodebuild test \
+            -project ios/PacificaKey.xcodeproj \
+            -scheme PacificaKey \
+            -destination "${DEST}" \
+            -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
+            -resultBundlePath "${RUNNER_TEMP}/PacificaKeyTests.xcresult" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+      - name: Upload test result bundle on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: PacificaKeyTests-xcresult
+          path: ${{ runner.temp }}/PacificaKeyTests.xcresult
+          if-no-files-found: ignore
+          retention-days: 7
+
+  testflight:
+    name: Archive & Upload to TestFlight
+    needs: [build-and-test]
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: macos-15
+    timeout-minutes: 40
+    concurrency:
+      group: ios-testflight-release
+      cancel-in-progress: false
+    steps:
+      # GitHub Actions disallows `secrets.*` in job-level `if:` expressions, so
+      # gate cleanly here before checking out or installing tooling.
+      - name: Check TestFlight signing secrets
+        id: secrets_check
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_P8_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8_BASE64 }}
+          IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
+          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          set +x
+          if [[ -z "${APP_STORE_CONNECT_API_KEY_ID}" ]]; then
+            echo "::notice::Skipping TestFlight upload: APP_STORE_CONNECT_API_KEY_ID is not configured. See docs/TESTFLIGHT_SETUP.md."
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          missing=()
+          for name in \
+            APPLE_TEAM_ID \
+            APP_STORE_CONNECT_ISSUER_ID \
+            APP_STORE_CONNECT_API_KEY_P8_BASE64 \
+            IOS_DIST_CERT_P12_BASE64 \
+            IOS_DIST_CERT_PASSWORD \
+            IOS_PROVISIONING_PROFILE_BASE64; do
+            if [[ -z "${!name}" ]]; then
+              missing+=("${name}")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            echo "::error::APP_STORE_CONNECT_API_KEY_ID is set, but required signing secret(s) are missing: ${missing[*]}"
+            exit 1
+          fi
+          echo "configured=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout repository
+        if: steps.secrets_check.outputs.configured == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select newest stable Xcode 26+ (iOS 26 SDK)
+        if: steps.secrets_check.outputs.configured == 'true'
+        run: |
+          set -euo pipefail
+          SELECTED=""
+          for app in $(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V -r); do
+            resolved="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$app")"
+            case "$resolved" in
+              *beta*|*Beta*|*Release_Candidate*|*RC*) continue ;;
+            esac
+            base="$(basename "$app")"
+            ver="${base#Xcode_}"
+            ver="${ver%.app}"
+            major="${ver%%.*}"
+            if [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 26 )); then
+              SELECTED="$resolved"
+              break
+            fi
+          done
+          if [[ -z "$SELECTED" ]]; then
+            echo "::error::No stable Xcode 26+ found (required by App Store Connect, ITMS-90725)."
+            exit 1
+          fi
+          sudo xcode-select -s "${SELECTED}/Contents/Developer"
+          echo "DEVELOPER_DIR=${SELECTED}/Contents/Developer" >> "${GITHUB_ENV}"
+          xcodebuild -version
+
+      - name: Install XcodeGen & generate Xcode project
+        if: steps.secrets_check.outputs.configured == 'true'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen generate --spec ios/project.yml
+
+      - name: Install signing certificate, provisioning profile & API key
+        id: signing
+        if: steps.secrets_check.outputs.configured == 'true'
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_P8_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8_BASE64 }}
+          IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
+          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+
+          if [[ ! "${APPLE_TEAM_ID}" =~ ^[A-Z0-9]{10}$ ]]; then
+            echo "::error::APPLE_TEAM_ID must be a 10-character uppercase alphanumeric ID."
+            exit 1
+          fi
+          if [[ ! "${APP_STORE_CONNECT_API_KEY_ID}" =~ ^[A-Z0-9]{8,16}$ ]]; then
+            echo "::error::APP_STORE_CONNECT_API_KEY_ID is malformed."
+            exit 1
+          fi
+          if [[ ! "${APP_STORE_CONNECT_ISSUER_ID}" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+            echo "::error::APP_STORE_CONNECT_ISSUER_ID must be a 36-character UUID."
+            exit 1
+          fi
+
+          SIGNING_DIR="${RUNNER_TEMP}/signing"
+          mkdir -p "${SIGNING_DIR}"
+          CERT_PATH="${SIGNING_DIR}/dist.p12"
+          PROFILE_PATH="${SIGNING_DIR}/PacificaKey.mobileprovision"
+          API_KEY_PATH="${SIGNING_DIR}/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8"
+          KEYCHAIN_PATH="${SIGNING_DIR}/pacifica-build.keychain-db"
+          EXPORT_OPTIONS_PATH="${SIGNING_DIR}/ExportOptions.plist"
+
+          python3 - "${CERT_PATH}" "${PROFILE_PATH}" "${API_KEY_PATH}" <<'PY'
+          import base64, os, pathlib, sys
+          pairs = [
+              ("IOS_DIST_CERT_P12_BASE64", sys.argv[1]),
+              ("IOS_PROVISIONING_PROFILE_BASE64", sys.argv[2]),
+              ("APP_STORE_CONNECT_API_KEY_P8_BASE64", sys.argv[3]),
+          ]
+          for env_name, out_path in pairs:
+              raw = "".join(os.environ[env_name].split())
+              data = base64.b64decode(raw, validate=True)
+              if not data:
+                  raise SystemExit(f"error: decoded {env_name} is empty")
+              path = pathlib.Path(out_path)
+              path.write_bytes(data)
+              path.chmod(0o600)
+          PY
+
+          if ! grep -qE '^-----BEGIN [A-Z0-9 ]+-----' "${API_KEY_PATH}"; then
+            echo "::error::Decoded APP_STORE_CONNECT_API_KEY_P8_BASE64 is not PEM-encoded."
+            exit 1
+          fi
+
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+          echo "::add-mask::${KEYCHAIN_PASSWORD}"
+
+          # Record existing user keychains so cleanup restores them cleanly.
+          security list-keychains -d user | sed -E 's/^[[:space:]]*"(.*)"[[:space:]]*$/\1/' > "${SIGNING_DIR}/prev_keychains.txt"
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r kc; do
+            [[ -n "$kc" ]] && EXISTING_KEYCHAINS+=("$kc")
+          done < "${SIGNING_DIR}/prev_keychains.txt"
+
+          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security import "${CERT_PATH}" \
+            -k "${KEYCHAIN_PATH}" \
+            -f pkcs12 \
+            -P "${IOS_DIST_CERT_PASSWORD}" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "${KEYCHAIN_PASSWORD}" \
+            "${KEYCHAIN_PATH}" >/dev/null
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" "${EXISTING_KEYCHAINS[@]+"${EXISTING_KEYCHAINS[@]}"}"
+          security find-identity -v -p codesigning "${KEYCHAIN_PATH}"
+
+          # Parse provisioning profile UUID & Name and render ExportOptions.plist.
+          security cms -D -i "${PROFILE_PATH}" > "${SIGNING_DIR}/profile.plist"
+          python3 - \
+            "${SIGNING_DIR}/profile.plist" \
+            "ios/ExportOptions.plist" \
+            "${EXPORT_OPTIONS_PATH}" \
+            "${APPLE_TEAM_ID}" \
+            "${GITHUB_OUTPUT}" <<'PY'
+          import pathlib, plistlib, sys
+          profile_plist, base_export, out_export, team_id, gh_out = sys.argv[1:6]
+          profile = plistlib.loads(pathlib.Path(profile_plist).read_bytes())
+          uuid = profile["UUID"]
+          name = profile["Name"]
+          bundle_id = "com.danielsuo.pacificakey"
+          app_id = profile.get("Entitlements", {}).get("application-identifier", "")
+          expected_app_id = f"{team_id}.{bundle_id}"
+          if app_id != expected_app_id:
+              raise SystemExit(
+                  f"error: provisioning profile application-identifier {app_id!r} != {expected_app_id!r}"
+              )
+          opts = plistlib.loads(pathlib.Path(base_export).read_bytes())
+          opts["teamID"] = team_id
+          opts["provisioningProfiles"] = {bundle_id: name}
+          pathlib.Path(out_export).write_bytes(plistlib.dumps(opts, fmt=plistlib.FMT_XML))
+          if any(ch in uuid or ch in name for ch in ("\r", "\n")):
+              raise SystemExit("error: provisioning profile UUID/Name contains newline")
+          with open(gh_out, "a", encoding="utf-8") as fh:
+              fh.write(f"profile_uuid={uuid}\n")
+              fh.write(f"profile_name={name}\n")
+          PY
+
+          PROFILE_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "${SIGNING_DIR}/profile.plist")"
+          # Install in both Xcode 16+ and legacy provisioning profile directories.
+          for dir in \
+            "${HOME}/Library/Developer/Xcode/UserData/Provisioning Profiles" \
+            "${HOME}/Library/MobileDevice/Provisioning Profiles"; do
+            mkdir -p "${dir}"
+            cp "${PROFILE_PATH}" "${dir}/${PROFILE_UUID}.mobileprovision"
+          done
+
+          {
+            echo "keychain_path=${KEYCHAIN_PATH}"
+            echo "api_key_path=${API_KEY_PATH}"
+            echo "export_options_path=${EXPORT_OPTIONS_PATH}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Archive & upload to TestFlight
+        if: steps.secrets_check.outputs.configured == 'true'
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          PROFILE_NAME: ${{ steps.signing.outputs.profile_name }}
+          API_KEY_PATH: ${{ steps.signing.outputs.api_key_path }}
+          EXPORT_OPTIONS_PATH: ${{ steps.signing.outputs.export_options_path }}
+          RAW_REF: ${{ github.ref }}
+          RAW_MARKETING_VERSION: ${{ inputs.marketing_version }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          set +x
+
+          VERSION="${RAW_MARKETING_VERSION}"
+          if [[ -z "${VERSION}" && "${RAW_REF}" == refs/tags/v* ]]; then
+            TAG_VER="${RAW_REF#refs/tags/v}"
+            VERSION="${TAG_VER%%-*}"
+          fi
+
+          EXTRA_SETTINGS=()
+          if [[ -n "${VERSION}" ]]; then
+            if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+              echo "::error::Invalid marketing version '${VERSION}' (expected X.Y or X.Y.Z)."
+              exit 1
+            fi
+            EXTRA_SETTINGS+=("MARKETING_VERSION=${VERSION}")
+          fi
+
+          ARCHIVE_PATH="${RUNNER_TEMP}/PacificaKey.xcarchive"
+          EXPORT_PATH="${RUNNER_TEMP}/export"
+
+          xcodebuild archive \
+            -project ios/PacificaKey.xcodeproj \
+            -scheme PacificaKey \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "${ARCHIVE_PATH}" \
+            -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="${APPLE_TEAM_ID}" \
+            CODE_SIGN_IDENTITY="Apple Distribution" \
+            PROVISIONING_PROFILE_SPECIFIER="${PROFILE_NAME}" \
+            CURRENT_PROJECT_VERSION="${BUILD_NUMBER}" \
+            "${EXTRA_SETTINGS[@]+"${EXTRA_SETTINGS[@]}"}"
+
+          ARCHIVED_PLIST="${ARCHIVE_PATH}/Products/Applications/PacificaKey.app/Info.plist"
+          ACTUAL_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${ARCHIVED_PLIST}")"
+          ACTUAL_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${ARCHIVED_PLIST}")"
+          test "${ACTUAL_BUILD}" = "${BUILD_NUMBER}"
+          test "${ACTUAL_BUNDLE_ID}" = "com.danielsuo.pacificakey"
+          test -s "${ARCHIVE_PATH}/Products/Applications/PacificaKey.app/PrivacyInfo.xcprivacy"
+
+          xcodebuild -exportArchive \
+            -archivePath "${ARCHIVE_PATH}" \
+            -exportPath "${EXPORT_PATH}" \
+            -exportOptionsPlist "${EXPORT_OPTIONS_PATH}" \
+            -authenticationKeyPath "${API_KEY_PATH}" \
+            -authenticationKeyID "${APP_STORE_CONNECT_API_KEY_ID}" \
+            -authenticationKeyIssuerID "${APP_STORE_CONNECT_ISSUER_ID}"
+
+      - name: Clean up temporary keychain & signing files
+        if: always()
+        env:
+          KEYCHAIN_PATH: ${{ steps.signing.outputs.keychain_path }}
+          PROFILE_UUID: ${{ steps.signing.outputs.profile_uuid }}
+        run: |
+          set -uo pipefail
+          set +x
+          SIGNING_DIR="${RUNNER_TEMP}/signing"
+          if [[ -f "${SIGNING_DIR}/prev_keychains.txt" ]]; then
+            PREV=()
+            while IFS= read -r kc; do
+              [[ -n "$kc" && -f "$kc" ]] && PREV+=("$kc")
+            done < "${SIGNING_DIR}/prev_keychains.txt"
+            if (( ${#PREV[@]} > 0 )); then
+              security list-keychains -d user -s "${PREV[@]}" || true
+            fi
+          fi
+          KC="${KEYCHAIN_PATH:-${SIGNING_DIR}/pacifica-build.keychain-db}"
+          if [[ -f "${KC}" ]]; then
+            security delete-keychain "${KC}" || true
+          fi
+          if [[ -n "${PROFILE_UUID}" ]]; then
+            rm -f \
+              "${HOME}/Library/Developer/Xcode/UserData/Provisioning Profiles/${PROFILE_UUID}.mobileprovision" \
+              "${HOME}/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+          fi
+          rm -rf "${SIGNING_DIR}"

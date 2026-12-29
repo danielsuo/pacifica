@@ -1,0 +1,101 @@
+name: Firmware CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firmware-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-build:
+    name: Host tests, lint & XIAO nRF52840 UF2
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: firmware
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@492818064124c6a36bcda892f08399032715a965 # 1.93.0
+        with:
+          targets: thumbv7em-none-eabihf
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: firmware
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run host unit tests (pacifica-core & pacifica-uf2)
+        run: cargo test --locked -- --nocapture
+
+      - name: Clippy (host crates)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Clippy (pacifica-xiao, thumbv7em-none-eabihf)
+        run: |
+          cargo clippy --locked -p pacifica-xiao \
+            --target thumbv7em-none-eabihf \
+            --features allow-unprovisioned \
+            -- -D warnings
+
+      - name: Verify default build fails closed without a PSK
+        run: |
+          if cargo check --locked -p pacifica-xiao --target thumbv7em-none-eabihf; then
+            echo "ERROR: pacifica-xiao compiled without a PSK or allow-unprovisioned!"
+            exit 1
+          fi
+
+      - name: Verify provisioned build succeeds with ephemeral key (not uploaded)
+        run: |
+          set -euo pipefail
+          key_file="$(mktemp)"
+          trap 'rm -f "$key_file"' EXIT
+          openssl rand -hex 32 > "$key_file"
+          PACIFICA_PSK_FILE="$key_file" cargo build --locked --release \
+            -p pacifica-xiao --target thumbv7em-none-eabihf
+          cargo run --locked -p pacifica-uf2 -- convert \
+            target/thumbv7em-none-eabihf/release/pacifica-xiao \
+            target/pacifica_key_provisioned_check.uf2
+          rm -f target/pacifica_key_provisioned_check.uf2
+
+      - name: Build unprovisioned release UF2 (fail-closed, no embedded secret)
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p pacifica-xiao \
+            --target thumbv7em-none-eabihf \
+            --features allow-unprovisioned
+          cargo run --locked -p pacifica-uf2 -- convert \
+            target/thumbv7em-none-eabihf/release/pacifica-xiao \
+            target/pacifica_key.uf2
+          cargo run --locked -p pacifica-uf2 -- verify target/pacifica_key.uf2
+          sha256sum target/pacifica_key.uf2 | tee target/pacifica_key.uf2.sha256
+
+      - name: Upload pacifica_key.uf2 artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pacifica-key-uf2-unprovisioned
+          path: |
+            firmware/target/pacifica_key.uf2
+            firmware/target/pacifica_key.uf2.sha256
+          if-no-files-found: error
+          retention-days: 30

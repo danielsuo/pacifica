@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B192C"/>
+      <stop offset="55%" stop-color="#102A43"/>
+      <stop offset="100%" stop-color="#081421"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="38%" r="52%">
+      <stop offset="0%" stop-color="#1D8FE1" stop-opacity="0.34"/>
+      <stop offset="65%" stop-color="#0F4C81" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#081421" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="vanBody" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
+    </linearGradient>
+    <linearGradient id="accent" gradientUnits="userSpaceOnUse" x1="328" y1="0" x2="696" y2="0">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F2942"/>
+      <stop offset="100%" stop-color="#1B4965"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed opaque background (iOS applies rounded-rect mask automatically) -->
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <rect width="1024" height="1024" fill="url(#glow)"/>
+
+  <!-- Subtle BLE signal arcs above the minivan roof -->
+  <g fill="none" stroke="url(#accent)" stroke-linecap="round">
+    <path d="M 444 334 A 96 96 0 0 1 580 334" stroke-width="24" opacity="0.95"/>
+    <path d="M 386 278 A 178 178 0 0 1 638 278" stroke-width="22" opacity="0.68"/>
+    <path d="M 328 222 A 260 260 0 0 1 696 222" stroke-width="20" opacity="0.38"/>
+  </g>
+  <circle cx="512" cy="364" r="16" fill="#38BDF8"/>
+
+  <!-- Sleek minivan silhouette (facing right, inspired by modern Pacifica profile) -->
+  <path
+    d="M 164 622
+       L 164 540
+       C 164 510, 174 476, 198 446
+       C 214 426, 240 416, 274 414
+       L 548 414
+       C 602 414, 638 428, 682 464
+       L 754 522
+       C 796 530, 836 544, 854 568
+       C 864 582, 866 602, 864 624
+       C 862 640, 850 650, 832 650
+       L 194 650
+       C 176 650, 164 638, 164 622 Z"
+    fill="url(#vanBody)"/>
+
+  <!-- Greenhouse / windows with crisp B/C pillars and sweeping D-pillar -->
+  <path
+    d="M 226 498
+       C 234 468, 252 450, 286 448
+       L 398 448
+       L 398 524
+       L 222 524
+       C 220 515, 222 506, 226 498 Z"
+    fill="url(#glass)"/>
+  <path
+    d="M 424 448
+       L 556 448
+       L 556 524
+       L 424 524 Z"
+    fill="url(#glass)"/>
+  <path
+    d="M 582 448
+       C 612 450, 638 462, 668 486
+       L 716 524
+       L 582 524 Z"
+    fill="url(#glass)"/>
+
+  <!-- Sliding door track & sculpted beltline accent -->
+  <line x1="226" y1="544" x2="404" y2="544" stroke="#64748B" stroke-width="6" stroke-linecap="round"/>
+  <path d="M 380 598 L 650 592" stroke="#94A3B8" stroke-width="7" stroke-linecap="round"/>
+  <!-- Door handles (front + sliding door paired) -->
+  <rect x="520" y="546" width="28" height="9" rx="4.5" fill="#475569"/>
+  <rect x="590" y="546" width="28" height="9" rx="4.5" fill="#475569"/>
+
+  <!-- Headlight & taillight accents -->
+  <path d="M 804 556 L 850 568 C 856 572, 858 580, 854 584 L 808 576 C 800 574, 798 560, 804 556 Z" fill="#38BDF8"/>
+  <path d="M 165 544 L 200 546 C 206 547, 206 562, 198 563 L 165 564 Z" fill="#F43F5E"/>
+
+  <!-- Wheel arches and wheels -->
+  <circle cx="308" cy="650" r="78" fill="#0B192C"/>
+  <circle cx="308" cy="650" r="60" fill="#1E293B" stroke="#CBD5E1" stroke-width="10"/>
+  <circle cx="308" cy="650" r="24" fill="#38BDF8"/>
+
+  <circle cx="724" cy="650" r="78" fill="#0B192C"/>
+  <circle cx="724" cy="650" r="60" fill="#1E293B" stroke="#CBD5E1" stroke-width="10"/>
+  <circle cx="724" cy="650" r="24" fill="#38BDF8"/>
+
+  <!-- Minimalist horizontal key emblem below the van -->
+  <g transform="translate(0, 26)" fill="none" stroke="url(#accent)" stroke-width="24" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="424" cy="792" r="46"/>
+    <line x1="470" y1="792" x2="640" y2="792"/>
+    <line x1="586" y1="792" x2="586" y2="830"/>
+    <line x1="630" y1="792" x2="630" y2="824"/>
+  </g>
+</svg>

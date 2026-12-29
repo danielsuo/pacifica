@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["core", "uf2", "xiao"]
+default-members = ["core", "uf2"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/danielsuo/pacifica"
+rust-version = "1.93"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = "symbols"
