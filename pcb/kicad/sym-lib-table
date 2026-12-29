@@ -1,0 +1,4 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "pacifica")(type "KiCad")(uri "${KIPRJMOD}/libs/pacifica.kicad_sym")(options "")(descr "Pacifica OBD-II Carrier"))
+)

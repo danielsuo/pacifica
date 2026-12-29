@@ -1,0 +1,13 @@
+(footprint "R0805"
+	(version 20260206)
+	(generator "pacifica_gen_kicad")
+	(layer "F.Cu")
+	(descr "EasyEDA/JLCPCB 0-deg aligned: R0805")
+	(property "Reference" "REF**" (at 0 0 0) (layer "F.Fab") (effects (font (size 0.5 0.5) (thickness 0.08))))
+	(property "Value" "R0805" (at 0 0 0) (layer "F.Fab") (hide yes) (effects (font (size 0.5 0.5) (thickness 0.08))))
+	(attr smd)
+	(fp_rect (start -1.720 -0.840) (end 1.720 0.840) (stroke (width 0.05) (type solid)) (fill no) (layer "F.CrtYd") (uuid "d8839382-c420-59c7-b215-54730c097cd5"))
+	(fp_rect (start -1.050 -0.680) (end 1.050 0.680) (stroke (width 0.1) (type solid)) (fill no) (layer "F.Fab") (uuid "11dc4214-8c0e-5aa4-b4e1-4212292c9324"))
+	(pad "1" smd roundrect (at -1.0000 0.0000) (size 1.1330 1.3770) (layers "F.Cu" "F.Paste" "F.Mask") (roundrect_rratio 0.15) (uuid "813300ea-e614-5ba6-ab8d-1f2c8ffa995e"))
+	(pad "2" smd roundrect (at 1.0000 0.0000) (size 1.1330 1.3770) (layers "F.Cu" "F.Paste" "F.Mask") (roundrect_rratio 0.15) (uuid "8bde4c8a-e944-530b-9cc0-bc1e2cc89289"))
+)

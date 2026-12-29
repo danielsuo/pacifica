@@ -1,0 +1,5 @@
+(version 1)
+(rule "HV_12V_clearance"
+    (condition "(A.NetName == '+12V_FUSED' || A.NetName == '+12V_RAW' || A.NetName == 'BST' || A.NetName == 'SW' || A.NetName == 'V_DAMP' || A.NetName == 'V_PROT') && B.NetName != A.NetName")
+    (constraint clearance (min 0.50mm))
+)

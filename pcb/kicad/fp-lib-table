@@ -1,0 +1,4 @@
+(fp_lib_table
+  (version 7)
+  (lib (name "pacifica")(type "KiCad")(uri "${KIPRJMOD}/libs/pacifica.pretty")(options "")(descr "Pacifica OBD-II Carrier (EasyEDA 0-deg aligned)"))
+)

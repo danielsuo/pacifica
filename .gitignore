@@ -1,0 +1,19 @@
+# OS & editor
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# KiCad local / backup / lock files
+*.kicad_prl
+*.lck
+*-bak
+*-backups/
+_autosave-*
+fp-info-cache
+
+# Slicer / build outputs
+*.gcode
+*.gcode.3mf
+__pycache__/
+*.pyc
